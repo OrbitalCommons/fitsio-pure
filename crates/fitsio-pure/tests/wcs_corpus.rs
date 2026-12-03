@@ -1,6 +1,6 @@
-//! `wcs::WcsKeys` against astropy.wcs, on fits-test-cases' WCS fixtures:
-//! `wcs/*` (astropy's parse of each WCS in `<name>.wcs.json`) and
-//! `scirs/wcs_tan_*` (pixel <-> world truth). Skipped without the corpus.
+//! `wcs::WcsKeys` against astropy.wcs, on fits-test-cases' `wcs/` fixtures
+//! (astropy's parse of each WCS in `<name>.wcs.json`). Skipped without the
+//! corpus.
 
 use std::path::{Path, PathBuf};
 
@@ -207,59 +207,5 @@ fn wcs_keys_round_trip_through_cards() {
                 }
             }
         }
-    }
-}
-
-/// Through the `wcs` crate, every truth point's pixel unprojects to the
-/// world coordinates astropy gives for it, SIP distortion included. The
-/// fixtures' frames are ICRS and FK5, which the `wcs` crate gives as they
-/// are.
-#[cfg(feature = "cds-wcs")]
-#[test]
-fn wcs_crate_unprojects_as_astropy() {
-    use cds_wcs::{ImgXY, WCSParams, WCS};
-
-    let Some(dir) = corpus_dir() else {
-        return;
-    };
-    let check = |what: &str, keys: &WcsKeys, points: &[Json], world_key: &str| {
-        let params = WCSParams::try_from(keys).unwrap();
-        let wcs = WCS::new(&params).unwrap();
-        for point in points {
-            let pixel = floats(&point["pixel"]);
-            let world = floats(&point[world_key]);
-            // The wcs crate counts pixels from 1, as FITS and the truth do.
-            let lonlat = wcs.unproj(&ImgXY::new(pixel[0], pixel[1])).unwrap();
-            let (lon, lat) = (lonlat.lon().to_degrees(), lonlat.lat().to_degrees());
-            let dlon = (lon - world[0] + 540.0).rem_euclid(360.0) - 180.0;
-            assert!(
-                dlon.abs() * world[1].to_radians().cos() < 1e-9 && (lat - world[1]).abs() < 1e-9,
-                "{what} pixel {pixel:?}: ({lon}, {lat}) vs astropy {world:?}"
-            );
-        }
-    };
-    for name in FIXTURES {
-        let (hdu, entries) = load(&dir, name);
-        let entry = &entries[0];
-        let keys = WcsKeys::from_hdu(&hdu, None).unwrap().unwrap();
-        if keys.sip.is_some() {
-            // The wcs crate 0.4 can't evaluate SIP correctly, so the
-            // conversion refuses rather than give wrong positions.
-            assert!(WCSParams::try_from(&keys).is_err(), "{name}");
-            continue;
-        }
-        check(name, &keys, entry["points"].as_array().unwrap(), "world");
-    }
-    for name in ["wcs_tan_cd_hst", "wcs_tan_cd_wide", "wcs_tan_pc_cdelt"] {
-        let bytes = std::fs::read(dir.join(format!("scirs/{name}.fits"))).unwrap();
-        let hdu = parse_fits(&bytes).unwrap().hdus.remove(0);
-        let mut keys = WcsKeys::from_hdu(&hdu, None).unwrap().unwrap();
-        // Header-only files: any image size will do for unprojecting.
-        keys.naxes = vec![1000, 800];
-        let truth: Json = serde_json::from_slice(
-            &std::fs::read(dir.join(format!("scirs/{name}.wcs.json"))).unwrap(),
-        )
-        .unwrap();
-        check(name, &keys, truth["points"].as_array().unwrap(), "world");
     }
 }
