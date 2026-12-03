@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+
+- **Feature `cds-wcs` and its `TryFrom<&wcs::WcsKeys>` for the `wcs` crate's `WCSParams`.** (#214) This is a breaking change. The released `wcs` 0.4.2 projects with `mapproj` 0.4.0, which has two bugs whose fixes are merged in cds-mapproj-rust but not released: its SIP polynomial is wrong (cds-mapproj-rust#5), so the bridge had to refuse SIP headers, and its inverse of a non-symmetric CD matrix swaps the off-diagonal terms (cds-mapproj-rust#6, merged 2026-12-01), so world-to-pixel was off by up to 40 px on fits-test-cases' `wcs/` fixtures. Projections move into `fitsio_pure::wcs` itself instead. The optional `wcs` and `serde` dependencies go with the feature.
+
 ## 0.27.0
 
 A minor release that adds a typed WCS keyword layer, the scope decided in #202. It also adds an optional bridge into CDS's `wcs` crate for projections.
