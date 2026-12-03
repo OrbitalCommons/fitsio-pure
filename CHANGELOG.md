@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- **`wcs::Wcs`: pixel ↔ world transformations in pure Rust.** (#214) Built from a `WcsKeys`, `pixel_to_world` and `world_to_pixel` convert one point, one coordinate per WCS axis, FITS pixels counted from 1. It is `no_std` with `alloc`, like the rest of the core, and follows FITS WCS Paper II and WCSLIB:
+  - **Projections:** zenithal `TAN`, `SIN` (with the `PV2_1`/`PV2_2` slant), `ARC`, `ZEA`, `STG`; cylindrical `CAR`, `MER`, `CEA` (`PV2_1`); all-sky `AIT`.
+  - **Spherical rotation:** the full native ↔ celestial rotation, with Paper II's `LONPOLE` and `LATPOLE` defaults and WCSLIB's choice between two native-pole solutions. `PV1_3`/`PV1_4` stand in for absent `LONPOLE`/`LATPOLE`.
+  - **SIP:** forward `A`/`B` with every term, the low-order ones included. World to pixel uses `AP`/`BP` when the header gives both, and otherwise inverts `A`/`B` by Newton iteration.
+  - **Linear and spectral axes:** any axes coupled by the linear part. Spectral axes (`FREQ`, `WAVE`, `AWAV`, `VRAD`, `VOPT`, `VELO`, `ZOPT`, `BETA`, `ENER`, `WAVN`) are linear in their own type and scaled from `CUNITi` to SI, as WCSLIB gives them; celestial `CUNITi` in arcmin, arcsec, mas or rad scale to degrees.
+  - **Refused with `WcsError::Unsupported`**, never computed wrongly: other projections (`AZP`, `ZPN`, `TPV`, `HPX`, conics, …), non-linear spectral algorithms (`-F2W`, `-LOG`, `-TAB`, …), `PV1_1`/`PV1_2` moving the reference point, any `PVi_m` a projection doesn't take (so SCAMP's TPV-style `PV` terms on `TAN`), and lookup-table distortion. Points outside a projection's domain are `WcsError::OutOfDomain`.
+  - There is no frame conversion: celestial coordinates are in the header's own frame.
+
+  Against astropy 8.0.1 (WCSLIB) on 13 new fixtures in fits-test-cases `wcs/` (one or more per projection; a near-pole field; `LONPOLE`/`LATPOLE` overrides; wide-field `CAR` and `AIT` with points outside their domains; TAN-SIP with and without `AP`/`BP`; a 4-axis `VRAD`/`STOKES` cube; and a `WAVE` cube with latitude before longitude), every grid point agrees to 1.3e-10° pixel to world and 1.6e-10 px world to pixel, and every point astropy can't convert is an error. The earlier `wcs/` and `scirs/` WCS fixtures agree too.
+- **`WcsKeys::distortion`**: the lookup-table distortion keywords present (`CPDISja`, `CQDISia`, `D2IMDISi`), which `Wcs::new` refuses.
+
 ### Removed
 
 - **Feature `cds-wcs` and its `TryFrom<&wcs::WcsKeys>` for the `wcs` crate's `WCSParams`.** (#214) This is a breaking change. The released `wcs` 0.4.2 projects with `mapproj` 0.4.0, which has two bugs whose fixes are merged in cds-mapproj-rust but not released: its SIP polynomial is wrong (cds-mapproj-rust#5), so the bridge had to refuse SIP headers, and its inverse of a non-symmetric CD matrix swaps the off-diagonal terms (cds-mapproj-rust#6, merged 2026-12-01), so world-to-pixel was off by up to 40 px on fits-test-cases' `wcs/` fixtures. Projections move into `fitsio_pure::wcs` itself instead. The optional `wcs` and `serde` dependencies go with the feature.

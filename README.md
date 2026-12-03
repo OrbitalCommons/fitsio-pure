@@ -25,6 +25,8 @@ The existing [`fitsio`](https://github.com/simonrw/rust-fitsio) crate wraps the 
 
 The core library is `no_std` compatible (with `alloc`) and compiles to `wasm32-unknown-unknown`.
 
+World coordinates are in the core too: `wcs::WcsKeys` reads and writes a header's WCS keywords, and `wcs::Wcs` converts pixel ↔ world through them (the `TAN`, `SIN`, `ARC`, `ZEA`, `STG`, `CAR`, `MER`, `CEA` and `AIT` projections, SIP distortion, and linear and spectral axes), matching astropy.wcs to 1e-9° on fits-test-cases' WCS fixtures.
+
 ## Supported types
 
 **Image pixel types:** `u8`, `i16`, `i32`, `i64`, `f32`, `f64`

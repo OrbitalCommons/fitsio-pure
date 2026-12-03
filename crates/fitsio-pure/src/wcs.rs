@@ -1,13 +1,52 @@
-//! World Coordinate System keywords, typed: the cards of FITS WCS Papers I
-//! and II and the SIP convention, read from a header and written back.
+//! World Coordinate System: the cards of FITS WCS Papers I and II and the
+//! SIP convention, read from a header and written back, and the pixel ↔
+//! world transformations they describe.
 //!
-//! [`WcsKeys`] is the keyword layer only. It reads which axes are celestial
-//! and the projection code, `CRPIXi`/`CRVALi`/`CUNITi`, the linear part as
-//! one CD matrix, `LONPOLE`/`LATPOLE`/`PVi_m`, `RADESYS`/`EQUINOX` and SIP
+//! [`WcsKeys`] is the keyword layer. It reads which axes are celestial and
+//! the projection code, `CRPIXi`/`CRVALi`/`CUNITi`, the linear part as one
+//! CD matrix, `LONPOLE`/`LATPOLE`/`PVi_m`, `RADESYS`/`EQUINOX` and SIP
 //! distortion coefficients.
 //!
+//! [`Wcs`] computes with them: pixel to world and world to pixel, through
+//! the linear part, SIP, the celestial projections of Paper II and its
+//! spherical rotation, and linear and spectral axes. What it doesn't
+//! compute it refuses with an error; see [`Wcs`].
+//!
+//! ```
+//! use fitsio_pure::header::Card;
+//! use fitsio_pure::value::Value;
+//! use fitsio_pure::wcs::{Wcs, WcsKeys};
+//!
+//! let cards: Vec<Card> = [
+//!     ("NAXIS", Value::Integer(2)),
+//!     ("CTYPE1", Value::String("RA---TAN".into())),
+//!     ("CTYPE2", Value::String("DEC--TAN".into())),
+//!     ("CRPIX1", Value::Float(50.5)),
+//!     ("CRPIX2", Value::Float(40.5)),
+//!     ("CRVAL1", Value::Float(150.0)),
+//!     ("CRVAL2", Value::Float(2.0)),
+//!     ("CD1_1", Value::Float(-2.8e-4)),
+//!     ("CD2_2", Value::Float(2.8e-4)),
+//! ]
+//! .iter()
+//! .map(|(k, v)| Card::new(k, v.clone()).unwrap())
+//! .collect();
+//! let keys = WcsKeys::from_cards(&cards, None).unwrap().unwrap();
+//! let wcs = Wcs::new(&keys).unwrap();
+//! let world = wcs.pixel_to_world(&[50.5, 40.5]).unwrap();
+//! assert!((world[0] - 150.0).abs() < 1e-12 && (world[1] - 2.0).abs() < 1e-12);
+//! let pixel = wcs.world_to_pixel(&world).unwrap();
+//! assert!((pixel[0] - 50.5).abs() < 1e-9 && (pixel[1] - 40.5).abs() < 1e-9);
+//! ```
+//!
 //! Axis numbers in keywords are 1-based (`CRPIX1`); indices into the vectors
-//! here are 0-based (`crpix[0]`).
+//! here are 0-based (`crpix[0]`). Pixel coordinates are FITS's, from 1.
+
+mod projection;
+mod transform;
+
+pub use projection::Projection;
+pub use transform::{Wcs, WcsError};
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -156,6 +195,10 @@ pub struct WcsKeys {
     /// SIP distortion, when `A_ORDER` and `B_ORDER` are given (primary WCS
     /// only).
     pub sip: Option<Sip>,
+    /// The lookup-table distortion keywords present (`CPDISja`, `CQDISia`,
+    /// WCS Paper IV's draft as astropy reads it, and `D2IMDISi`), which are
+    /// not read further: [`Wcs::new`] refuses such a WCS.
+    pub distortion: Vec<String>,
     /// Keywords present but set aside by the rules above.
     pub ignored: Vec<String>,
 }
@@ -510,6 +553,16 @@ impl WcsKeys {
             radesys,
             equinox,
             sip,
+            distortion: keys
+                .0
+                .keys()
+                .filter(|key| {
+                    ["CPDIS", "CQDIS", "D2IMDIS"]
+                        .iter()
+                        .any(|p| index1(key, p, s).is_some())
+                })
+                .map(|key| key.to_string())
+                .collect(),
             ignored,
         }))
     }
