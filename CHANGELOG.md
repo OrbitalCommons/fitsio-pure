@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.28.0
+
+A breaking release. It replaces the optional bridge into CDS's `wcs` crate with pure-Rust projections in `fitsio_pure::wcs` (#214).
+
+- **cargo-semver-checks against 0.27.0** (`--all-features`): 202 checks, 200 pass, 2 fail, both expected: the removed `cds-wcs` feature and the new `WcsKeys::distortion` field, which breaks struct literals of `WcsKeys`.
+- **Checks against this release:**
+  - FastFitsCutter, soar-video, Transit-Detector, serialimage, refimage and AstroBurst pass against it unchanged.
+  - rustafits, which uses `default-features = false` and the old API, builds; its tests pass but for its existing timing test.
+- **Migrating from `cds-wcs`:** build a `wcs::Wcs` from the `WcsKeys` and call `pixel_to_world`/`world_to_pixel`. Pixels count from 1, as with the `wcs` crate. SIP headers, which the bridge refused, now work, and world to pixel is right for every CD matrix.
 
 ### Added
 
