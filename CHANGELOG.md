@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.29.0
+
+A minor release that changes `Wcs::world_to_pixel`'s results for SIP headers with `AP`/`BP` (#219). There is no API break.
+
+- **cargo-semver-checks against 0.28.0** (`--all-features`): 202 checks, 202 pass, no update required. The API change is one addition, `Wcs::world_to_pixel_sip_inverse`. The release is still minor rather than a patch because results change.
+- **Checks against this release:**
+  - FastFitsCutter, soar-video, Transit-Detector, serialimage, refimage and AstroBurst pass against it unchanged.
+  - rustafits, which uses `default-features = false` and the old API, builds; its tests pass but for its existing timing test.
 
 ### Changed
 
