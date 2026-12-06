@@ -321,9 +321,10 @@ fn spectral_scale(kind: &str, unit: &str) -> Option<Result<f64, WcsError>> {
 ///   any axes;
 /// - SIP distortion (Shupe et al. 2005) on pixel axes 1 and 2, every
 ///   coefficient of `A`/`B` up to the order, the low-order ones included.
-///   World to pixel uses `AP`/`BP` when the header gives both, so its
-///   accuracy is that of the header's fit; without them it inverts `A`/`B`
-///   by Newton iteration, to 1e-10 px;
+///   World to pixel inverts `A`/`B` by Newton iteration to 1e-10 px, as
+///   astropy's `all_world2pix`, starting from `AP`/`BP` when the header
+///   gives both ([`Wcs::world_to_pixel_sip_inverse`] gives `AP`/`BP`
+///   alone);
 /// - the celestial projections `TAN`, `SIN` (with the `PV2_1`/`PV2_2`
 ///   slant), `ARC`, `ZEA`, `STG`, `CAR`, `MER`, `CEA` (`PV2_1`) and `AIT`
 ///   (Paper II), with the full spherical rotation and Paper II's `LONPOLE`
@@ -581,9 +582,25 @@ impl Wcs {
     }
 
     /// The FITS pixel (1-based, one coordinate per WCS axis) of world
-    /// coordinates `world`. With SIP distortion this uses `AP`/`BP` when
-    /// the header gives both, and otherwise inverts `A`/`B` iteratively.
+    /// coordinates `world`. With SIP distortion this inverts `A`/`B` by
+    /// Newton iteration to 1e-10 px, as astropy's `all_world2pix` does,
+    /// starting from the header's `AP`/`BP` inverse when it gives both; see
+    /// [`Wcs::world_to_pixel_sip_inverse`] for `AP`/`BP` alone.
     pub fn world_to_pixel(&self, world: &[f64]) -> Result<Vec<f64>, WcsError> {
+        self.to_pixel(world, true)
+    }
+
+    /// As [`Wcs::world_to_pixel`], but with SIP distortion and `AP`/`BP`
+    /// given, the header's `AP`/`BP` inverse as it is, without refining it
+    /// on `A`/`B`: only as accurate as the header's fit (astropy's
+    /// `sip_foc2pix` of `wcs_world2pix`). Without `AP`/`BP` it is
+    /// `world_to_pixel`.
+    pub fn world_to_pixel_sip_inverse(&self, world: &[f64]) -> Result<Vec<f64>, WcsError> {
+        self.to_pixel(world, false)
+    }
+
+    /// World to pixel; `refine` refines a SIP `AP`/`BP` inverse on `A`/`B`.
+    fn to_pixel(&self, world: &[f64], refine: bool) -> Result<Vec<f64>, WcsError> {
         self.check(world)?;
         let n = self.n;
         let mut x: Vec<f64> = (0..n)
@@ -599,12 +616,16 @@ impl Wcs {
             .map(|i| (0..n).map(|j| self.cd_inverse[i * n + j] * x[j]).sum())
             .collect();
         if let Some(sip) = &self.sip {
-            let (u, v) = match (&sip.ap, &sip.bp) {
+            let (uu, vv) = (d[0], d[1]);
+            let inverse = match (&sip.ap, &sip.bp) {
                 (Some(ap), Some(bp)) => {
-                    let (uu, vv) = (d[0], d[1]);
-                    (uu + sip_value(ap, uu, vv), vv + sip_value(bp, uu, vv))
+                    Some((uu + sip_value(ap, uu, vv), vv + sip_value(bp, uu, vv)))
                 }
-                _ => sip_newton(sip, d[0], d[1])?,
+                _ => None,
+            };
+            let (u, v) = match (inverse, refine) {
+                (Some(start), false) => start,
+                (start, _) => sip_newton(sip, uu, vv, start.unwrap_or((uu, vv)))?,
             };
             d[0] = u;
             d[1] = v;
@@ -614,9 +635,14 @@ impl Wcs {
 }
 
 /// `(u, v)` with `u + A(u, v) = uu` and `v + B(u, v) = vv`, by Newton's
-/// method from `(uu, vv)`.
-fn sip_newton(sip: &super::Sip, uu: f64, vv: f64) -> Result<(f64, f64), WcsError> {
-    let (mut u, mut v) = (uu, vv);
+/// method from `start`.
+fn sip_newton(
+    sip: &super::Sip,
+    uu: f64,
+    vv: f64,
+    start: (f64, f64),
+) -> Result<(f64, f64), WcsError> {
+    let (mut u, mut v) = start;
     for _ in 0..100 {
         let fu = u + sip_value(&sip.a, u, v) - uu;
         let fv = v + sip_value(&sip.b, u, v) - vv;

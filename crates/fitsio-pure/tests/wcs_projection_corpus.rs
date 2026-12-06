@@ -95,12 +95,15 @@ struct Worst {
     pixel: f64,
     round_trip: f64,
     refused: usize,
+    /// `world_to_pixel_sip_inverse` against astropy's `sip_foc2pix`.
+    raw_ap: f64,
 }
 
 /// Every truth point of every projection fixture, in both directions, to
-/// 1e-9° and 1e-6 px; where astropy has no answer (outside the
-/// projection's domain), an error. The native pole and `LONPOLE` are
-/// WCSLIB's.
+/// 1e-9° and 1e-6 px (world -> pixel against `all_world2pix`, and the raw
+/// `AP`/`BP` inverse against `sip_foc2pix`); where astropy has no answer
+/// (outside the projection's domain), an error. The native pole and
+/// `LONPOLE` are WCSLIB's.
 #[test]
 fn projections_match_astropy() {
     let Some(dir) = corpus_dir() else {
@@ -147,11 +150,18 @@ fn projections_match_astropy() {
         for point in truth["world_to_pixel"].as_array().unwrap() {
             let world = floats(&point["world"]);
             let got = wcs.world_to_pixel(&world);
-            // With AP/BP, the header's inverse is what's computed.
-            let want = match point.get("pixel_ap") {
-                Some(p) => p,
-                None => &point["pixel"],
-            };
+            // The header's AP/BP alone, as astropy's sip_foc2pix gives it.
+            if let Some(ap) = point.get("pixel_ap") {
+                let raw = wcs.world_to_pixel_sip_inverse(&world).unwrap();
+                let d = pixel_difference(&raw, &floats(ap));
+                assert!(
+                    d < PIXELS,
+                    "{name} world {world:?} AP/BP: {raw:?} vs {ap:?}"
+                );
+                worst.raw_ap = worst.raw_ap.max(d);
+            }
+            // astropy's all_world2pix.
+            let want = &point["pixel"];
             if want.is_null() {
                 assert_eq!(got, Err(WcsError::OutOfDomain), "{name} world {world:?}");
                 worst.refused += 1;
@@ -166,15 +176,8 @@ fn projections_match_astropy() {
             );
             worst.pixel = worst.pixel.max(d);
         }
-        // AP/BP is a fit, good to 0.02 px over this grid; the exact inverse
-        // round-trips to 1e-6 px.
-        let round_trip = if name == "wcs_proj_tan_sip_inverse" {
-            0.03
-        } else {
-            PIXELS
-        };
         assert!(
-            worst.round_trip < round_trip,
+            worst.round_trip < PIXELS,
             "{name} round trip {}",
             worst.round_trip
         );
@@ -207,8 +210,10 @@ fn sip_without_inverse_matches_all_world2pix() {
 
 /// The earlier fixtures' truth points: `wcs/*` (PC x CDELT, CROTA2,
 /// TAN-SIP, a RA/DEC/FREQ cube) and `scirs/wcs_tan_*`, pixel -> world to
-/// 1e-9°, and back to the pixel to 1e-6 px (inverting SIP exactly: the
-/// `wcs_tan_sip` fixture's AP/BP are random, not an inverse).
+/// 1e-9°, and back to the pixel to 1e-6 px. The `wcs_tan_sip` fixture's
+/// AP/BP are random, not an inverse, so its round trip shows that
+/// `world_to_pixel` refines them on A/B, as `all_world2pix` does, where
+/// AP/BP alone are 0.52 px out.
 #[test]
 fn earlier_fixtures_match_astropy() {
     let Some(dir) = corpus_dir() else {
@@ -225,10 +230,7 @@ fn earlier_fixtures_match_astropy() {
     ];
     for (sub, name) in fixtures {
         let (hdu, truth) = load(&dir.join(sub), name);
-        let mut keys = WcsKeys::from_hdu(&hdu, None).unwrap().unwrap();
-        if let Some(sip) = keys.sip.as_mut() {
-            (sip.ap, sip.bp) = (None, None);
-        }
+        let keys = WcsKeys::from_hdu(&hdu, None).unwrap().unwrap();
         let wcs = Wcs::new(&keys).unwrap_or_else(|e| panic!("{name}: {e}"));
         let points = match truth.get("wcs") {
             Some(entries) => entries[0]["points"].clone(),
@@ -250,6 +252,8 @@ fn earlier_fixtures_match_astropy() {
             let d = pixel_difference(&back, &pixel);
             assert!(d < PIXELS, "{name} world {want:?}: {back:?} vs {pixel:?}");
             worst.round_trip = worst.round_trip.max(d);
+            let raw = wcs.world_to_pixel_sip_inverse(&want).unwrap();
+            worst.raw_ap = worst.raw_ap.max(pixel_difference(&raw, &pixel));
         }
         println!("{name}: {worst:?}");
     }
