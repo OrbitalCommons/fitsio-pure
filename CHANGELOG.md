@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`Wcs::world_to_pixel` now refines a SIP `AP`/`BP` inverse on `A`/`B`, so its results change for every header with `AP`/`BP`.** (#219) 0.28.0 evaluated `AP`/`BP` directly, so it was only as accurate as the header's fitted inverse. Now `AP`/`BP` is the starting point for Newton iteration on the forward `A`/`B`, to 1e-10 px, as astropy's `all_world2pix` does. Headers without `AP`/`BP` are unchanged.
+
+  | fixture (fits-test-cases `wcs/`) | 0.28.0 vs `all_world2pix` | now |
+  |---|---|---|
+  | `wcs_tan_sip` (random `AP`/`BP`, not an inverse) | 0.52 px | 1.3e-10 px |
+  | `wcs_proj_tan_sip_inverse` (`AP`/`BP` fitted to order 5) | 6e-4 px in the image, 0.021 px at the grid's margin | 1.5e-10 px |
+
+  The tests now compare `world_to_pixel` with `all_world2pix` on every SIP fixture, and pixel → world → pixel round trips through `AP`/`BP` headers to within 1e-6 px; 0.28.0 allowed 0.03 px.
+
+### Added
+
+- **`Wcs::world_to_pixel_sip_inverse`**: the header's `AP`/`BP` inverse alone, without the refinement, for anyone who wants 0.28.0's results. It matches astropy's `sip_foc2pix` of `wcs_world2pix` to 1.5e-10 px.
+
 ## 0.28.0
 
 A breaking release. It replaces the optional bridge into CDS's `wcs` crate with pure-Rust projections in `fitsio_pure::wcs` (#214).
