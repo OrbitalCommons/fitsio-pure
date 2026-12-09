@@ -724,3 +724,96 @@ fn compressed_sections_and_rows_match_cfitsio() {
         }
     }
 }
+
+/// `estimate_noise` gives what cfitsio's `fits_img_stats_float` gives, NaN
+/// pixels skipped as cfitsio skips its null value, including images too
+/// narrow for some estimates.
+#[test]
+fn noise_estimates_match_cfitsio() {
+    use fitsio_pure::compress::estimate_noise;
+
+    // cfitsio's FLOATNULLVALUE, which stands in for NaN on its side.
+    const NULL: f32 = -9.11912E-36;
+    let mut with_nans: Vec<f32> = sky(5000.0, -5000.0).iter().map(|&v| v as f32).collect();
+    for i in [3, 70, 71, 500, W * H - 1] {
+        with_nans[i] = f32::NAN;
+    }
+    let images: Vec<(Vec<f32>, usize, usize)> = vec![
+        (noisy(), W, H),
+        (with_nans, W, H),
+        (noisy()[..8 * 40].to_vec(), 8, 40),
+        (noisy()[..4 * 3].to_vec(), 4, 3),
+    ];
+    for (pixels, nx, ny) in images {
+        let ours = estimate_noise(&pixels, nx, ny);
+        let nulls = pixels.iter().any(|v| v.is_nan());
+        let mut theirs: Vec<f32> = pixels
+            .iter()
+            .map(|&v| if v.is_nan() { NULL } else { v })
+            .collect();
+        let (mut n2, mut n3, mut n5, mut status) = (0.0, 0.0, 0.0, 0);
+        let (mut ngood, mut min, mut max) = (0, 0.0f32, 0.0f32);
+        unsafe {
+            fitsio::sys::fits_img_stats_float(
+                theirs.as_mut_ptr(),
+                nx as _,
+                ny as _,
+                i32::from(nulls),
+                NULL,
+                &mut ngood,
+                &mut min,
+                &mut max,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut n2,
+                &mut n3,
+                &mut n5,
+                &mut status,
+            );
+        }
+        assert_eq!(status, 0);
+        assert_eq!(
+            (ours.noise2, ours.noise3, ours.noise5),
+            (n2, n3, n5),
+            "{nx} x {ny}"
+        );
+    }
+}
+
+/// One step for the whole image, from its noise estimate, compresses as
+/// cfitsio's absolute quantization step (a negative `q`) does: the same
+/// `ZSCALE` in every tile and the same tiles.
+#[test]
+fn whole_image_step_matches_cfitsio() {
+    use fitsio_pure::compress::estimate_noise;
+
+    let pixels = noisy();
+    let step = estimate_noise(&pixels, W, H).best() / 4.0;
+    // cfitsio takes the step as a float.
+    let step = f64::from(step as f32);
+    let dir = tempfile::tempdir().unwrap();
+    for (spec, opts) in [
+        (
+            format!("R 16,8; q {}", -(step as f32)),
+            TileCompression::rice().tile_dims(&[16, 8]),
+        ),
+        (format!("R; q {}", -(step as f32)), TileCompression::rice()),
+    ] {
+        let opts = opts.quantize(
+            Quantize::new()
+                .step(step)
+                .seed(DitherSeed::Fixed(SEED as u16)),
+        );
+        let (c, p) = (dir.path().join("c.fits"), dir.path().join("p.fits"));
+        let _ = std::fs::remove_file(&c);
+        cfitsio_writes(&c, &spec, ImageType::Float, &pixels);
+        pure_writes(&p, &opts, &pixels);
+        let rows = tile_rows(&p);
+        assert!(
+            rows.iter().all(|r| r.scale.is_none_or(|(s, _)| s == step)),
+            "{spec}"
+        );
+        assert_same_tiles(&c, &p, false, &spec);
+    }
+}
