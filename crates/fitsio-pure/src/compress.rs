@@ -144,6 +144,25 @@ impl Quantize {
     /// A fixed quantization step for every tile, as a negative
     /// [`level`](Self::level) gives, but exact: `level` takes an `f32`, as
     /// cfitsio does, which rounds a step computed in `f64`.
+    ///
+    /// Every tile's `ZSCALE` is then `step`. Each tile still has its own
+    /// `ZZERO`, its minimum rounded to a multiple of `step`, as cfitsio sets
+    /// it, and its own dither offsets.
+    ///
+    /// This is how to quantize a whole image with one noise-based step, as
+    /// refimage does, rather than with a step from each tile's own noise:
+    ///
+    /// ```
+    /// use fitsio_pure::compress::{estimate_noise, Quantize, TileCompression};
+    ///
+    /// let (w, h) = (64, 48);
+    /// let pixels: Vec<f32> = (0..w * h).map(|i| 100.0 + ((i * 7919) % 13) as f32).collect();
+    /// // cfitsio's noise estimate of the whole image, and its default q of 4.
+    /// let step = estimate_noise(&pixels, w, h).best() / 4.0;
+    /// let opts = TileCompression::rice().quantize(Quantize::new().step(step));
+    /// # assert!(step > 0.0);
+    /// # fitsio_pure::compress::compress_image_hdu(&[w, h], &pixels, &opts, &[]).unwrap();
+    /// ```
     pub fn step(mut self, step: f64) -> Self {
         self.level = -step.abs();
         self
@@ -1194,15 +1213,8 @@ fn hcompress_scale(request: f32, values: &[i32], cols: usize, rows: usize, nullc
                 false => f64::from(v),
             })
             .collect();
-        let noise = noise5(&data, cols, rows, nullcheck);
-        let mut noise3 = noise.noise3;
-        if noise.noise2 != 0.0 && noise.noise2 < noise3 {
-            noise3 = noise.noise2;
-        }
-        if noise.noise5 != 0.0 && noise.noise5 < noise3 {
-            noise3 = noise.noise5;
-        }
-        (f64::from(request) * noise3) as f32
+        let noise = noise5(&data, cols, rows, nullcheck).estimate().best();
+        (f64::from(request) * noise) as f32
     } else {
         -request
     };
@@ -1266,14 +1278,7 @@ fn quantize_tile<F: Float>(
         let stdev = if nullcheck && noise.ngood == 0 {
             1.0
         } else {
-            let mut stdev = noise.noise3;
-            if noise.noise2 != 0.0 && noise.noise2 < stdev {
-                stdev = noise.noise2;
-            }
-            if noise.noise5 != 0.0 && noise.noise5 < stdev {
-                stdev = noise.noise5;
-            }
-            stdev
+            noise.estimate().best()
         };
         let delta = if qlevel == 0.0 {
             stdev / 4.0
@@ -1351,6 +1356,71 @@ fn quantize_tile<F: Float>(
     Some((idata, delta, zeropt))
 }
 
+/// cfitsio's noise estimates of an image, as `fits_img_stats_float` gives
+/// them: the median absolute differences of 2nd, 3rd and 5th order along
+/// each row, scaled to a Gaussian's standard deviation, and their median
+/// over the rows. They are 0 where too few pixels allow an estimate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoiseEstimate {
+    /// From differences of neighbouring pixels.
+    pub noise2: f64,
+    /// From 3rd-order differences, insensitive to slopes.
+    pub noise3: f64,
+    /// From 5th-order differences, insensitive to curvature.
+    pub noise5: f64,
+}
+
+impl NoiseEstimate {
+    /// The noise cfitsio quantizes with: `noise3`, or `noise2` or `noise5`
+    /// when one of those is smaller and not 0.
+    pub fn best(&self) -> f64 {
+        let mut best = self.noise3;
+        if self.noise2 != 0.0 && self.noise2 < best {
+            best = self.noise2;
+        }
+        if self.noise5 != 0.0 && self.noise5 < best {
+            best = self.noise5;
+        }
+        best
+    }
+}
+
+/// A float pixel type cfitsio's noise estimator takes: `f32` or `f64`.
+pub trait NoisePixel: sealed::Sealed + Copy {
+    #[doc(hidden)]
+    fn estimate(pixels: &[Self], nx: usize, ny: usize) -> NoiseEstimate;
+}
+
+macro_rules! noise_pixel {
+    ($t:ty) => {
+        impl NoisePixel for $t {
+            fn estimate(pixels: &[Self], nx: usize, ny: usize) -> NoiseEstimate {
+                let nullcheck = pixels.iter().any(|v| v.is_nan());
+                noise5(pixels, nx, ny, nullcheck).estimate()
+            }
+        }
+    };
+}
+
+noise_pixel!(f32);
+noise_pixel!(f64);
+
+/// cfitsio's noise estimates of the `nx` by `ny` image `pixels` (`nx`
+/// fastest), as `fits_img_stats_float` computes them for quantizing, in the
+/// pixel type's own arithmetic. NaN pixels are skipped.
+///
+/// With [`Quantize::step`] it quantizes a whole image with one step from its
+/// overall noise; see there for an example. Each tile's own step, without
+/// `step`, comes from the same estimate of the tile.
+///
+/// # Panics
+///
+/// If `pixels` holds fewer than `nx * ny` values.
+pub fn estimate_noise<T: NoisePixel>(pixels: &[T], nx: usize, ny: usize) -> NoiseEstimate {
+    assert!(pixels.len() >= nx * ny, "fewer than nx * ny pixels");
+    T::estimate(&pixels[..nx * ny], nx, ny)
+}
+
 /// Pixel statistics of a tile: non-null count, range and noise estimates.
 struct Noise<F> {
     ngood: usize,
@@ -1359,6 +1429,16 @@ struct Noise<F> {
     noise2: f64,
     noise3: f64,
     noise5: f64,
+}
+
+impl<F> Noise<F> {
+    fn estimate(&self) -> NoiseEstimate {
+        NoiseEstimate {
+            noise2: self.noise2,
+            noise3: self.noise3,
+            noise5: self.noise5,
+        }
+    }
 }
 
 /// The non-null count and range alone, for an absolute quantization step.
@@ -1949,6 +2029,46 @@ mod tests {
         let file = file_with(&[20, 4], &pixels, &opts);
         let parsed = parse_fits(&file).unwrap();
         assert_eq!(max_zscale(&file, &parsed.hdus[1]), step);
+    }
+
+    /// One step from the whole image's noise is every tile's `ZSCALE`, and
+    /// the estimate is the one a whole-image tile is quantized with.
+    #[test]
+    fn whole_image_step_from_the_noise_estimate() {
+        let (w, h) = (57, 23);
+        let mut pixels = noisy(w, h);
+        pixels[40] = f32::NAN;
+        let noise = estimate_noise(&pixels, w, h);
+        assert!(noise.noise2 > 0.0 && noise.noise3 > 0.0 && noise.noise5 > 0.0);
+        let best = noise.best();
+        assert!(best <= noise.noise3);
+
+        let zscales = |file: &[u8]| -> Vec<f64> {
+            let hdu = &parse_fits(file).unwrap().hdus[1];
+            let rows = match hdu.info {
+                crate::hdu::HduInfo::CompressedImage { naxis2, .. } => naxis2,
+                _ => panic!(),
+            };
+            (0..rows)
+                .map(|r| {
+                    let at = hdu.data_start + r * 24 + 8;
+                    f64::from_be_bytes(file[at..at + 8].try_into().unwrap())
+                })
+                .collect()
+        };
+        // One step for every row tile.
+        let step = best / 4.0;
+        let opts = TileCompression::rice().quantize(Quantize::new().step(step));
+        let scales = zscales(&file_with(&[w, h], &pixels, &opts));
+        assert_eq!(scales.len(), h);
+        assert!(scales.iter().all(|&s| s == step), "{scales:?}");
+        // A single tile of the whole image is quantized with the same estimate.
+        let whole = TileCompression::rice().tile_rows(h);
+        assert_eq!(zscales(&file_with(&[w, h], &pixels, &whole)), [step]);
+        // f64 too.
+        let wide: Vec<f64> = pixels.iter().map(|&v| f64::from(v)).collect();
+        let wide_noise = estimate_noise(&wide, w, h);
+        assert!((wide_noise.best() - best).abs() < 1e-5 * best);
     }
 
     #[test]
