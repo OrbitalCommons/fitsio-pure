@@ -20,6 +20,9 @@ pub(crate) struct CompressSpec {
     /// whole first axis and one pixel along the others, as in cfitsio.
     tiles: Vec<usize>,
     quantize: Quantize,
+    /// `HCOMPRESS_1`'s scale, `; s SCALE`, and smoothing, `HS`.
+    hcompress_scale: f32,
+    hcompress_smooth: bool,
 }
 
 /// Split a trailing `[compress …]` off `path`, if it has one.
@@ -38,21 +41,25 @@ pub(crate) fn split_path(path: &Path) -> Result<(PathBuf, Option<CompressSpec>)>
 }
 
 /// Parse what follows `compress`, as cfitsio's `ffparsecompspec` does:
-/// an algorithm (`R` for `RICE_1`, `G` for `GZIP_1`), tile dimensions such as
-/// `100,100`, then `; q LEVEL` (or `q0 LEVEL`, without dithering).
+/// an algorithm (`R` for `RICE_1`, `G` for `GZIP_1`, `H` for `HCOMPRESS_1`,
+/// `HS` for it smoothed), tile dimensions such as `100,100`, then options:
+/// `q LEVEL` (or `q0 LEVEL`, without dithering) and `s SCALE`, the
+/// `HCOMPRESS_1` scale.
 fn parse(spec: &str) -> Result<CompressSpec> {
     let unsupported = |what: &str| Error::Message(format!("unsupported compression spec: {what}"));
     let mut rest = spec.trim_start();
     let word_end = rest.find([' ', ';']).unwrap_or(rest.len());
-    let algorithm = match rest.as_bytes().first().map(u8::to_ascii_uppercase) {
-        None | Some(b';') => Algorithm::Rice,
+    let word = &rest.as_bytes()[..word_end];
+    let algorithm = match word.first().map(u8::to_ascii_uppercase) {
+        None => Algorithm::Rice,
         Some(b'R') => Algorithm::Rice,
         Some(b'G') => Algorithm::Gzip,
+        Some(b'H') => Algorithm::Hcompress,
         Some(_) => return Err(unsupported(&rest[..word_end])),
     };
-    if !rest.starts_with(';') {
-        rest = &rest[word_end..];
-    }
+    let hcompress_smooth = algorithm == Algorithm::Hcompress
+        && word.get(1).is_some_and(|b| b.eq_ignore_ascii_case(&b'S'));
+    rest = &rest[word_end..];
 
     let (tiles_text, options) = match rest.split_once(';') {
         Some((tiles, options)) => (tiles, Some(options)),
@@ -65,8 +72,15 @@ fn parse(spec: &str) -> Result<CompressSpec> {
         .collect::<Result<Vec<usize>>>()?;
 
     let mut quantize = Quantize::new();
+    let mut hcompress_scale = 0.0;
     if let Some(options) = options {
         for option in options.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+            // cfitsio takes a scale whatever the algorithm, and ignores it
+            // but for HCOMPRESS_1.
+            if let Some(value) = option.strip_prefix(['s', 'S']) {
+                hcompress_scale = value.trim().parse().map_err(|_| unsupported(option))?;
+                continue;
+            }
             let Some(value) = option.strip_prefix(['q', 'Q']) else {
                 return Err(unsupported(option));
             };
@@ -96,12 +110,25 @@ fn parse(spec: &str) -> Result<CompressSpec> {
         algorithm,
         tiles,
         quantize,
+        hcompress_scale,
+        hcompress_smooth,
     })
 }
 
 impl CompressSpec {
     /// The settings for an image with axes `naxes`.
     fn for_image(&self, naxes: &[usize]) -> TileCompression {
+        let opts = TileCompression::new(self.algorithm)
+            .quantize(self.quantize)
+            .hcompress_scale(self.hcompress_scale)
+            .hcompress_smooth(self.hcompress_smooth);
+        // No first tile dimension and none above 1 after it leaves HCOMPRESS_1
+        // tiles to cfitsio's default.
+        let default = self.tiles.first().is_none_or(|&n| n == 0)
+            && self.tiles.iter().skip(1).all(|&n| n <= 1);
+        if self.algorithm == Algorithm::Hcompress && default {
+            return opts;
+        }
         let tiles: Vec<usize> = naxes
             .iter()
             .enumerate()
@@ -113,9 +140,7 @@ impl CompressSpec {
                 },
             )
             .collect();
-        TileCompression::new(self.algorithm)
-            .tile_dims(&tiles)
-            .quantize(self.quantize)
+        opts.tile_dims(&tiles)
     }
 }
 
@@ -226,7 +251,9 @@ mod tests {
                 CompressSpec {
                     algorithm,
                     tiles,
-                    quantize
+                    quantize,
+                    hcompress_scale: 0.0,
+                    hcompress_smooth: false,
                 },
                 "{spec:?}"
             );
@@ -235,7 +262,22 @@ mod tests {
             parse("; q0").unwrap().quantize,
             rice.level(16.0).dither(Dither::None)
         );
-        for bad in [" H", " P", "; qz 4", "; s 2", " R x,y"] {
+        let hcompress = [
+            (" H", vec![], 0.0, false),
+            (" HCOMPRESS 100,100", vec![100, 100], 0.0, false),
+            (" HS; s 2.5", vec![], 2.5, true),
+            (" hs 64,32; q 8, s -20", vec![64, 32], -20.0, true),
+        ];
+        for (spec, tiles, scale, smooth) in hcompress {
+            let parsed = parse(spec).unwrap();
+            assert_eq!(parsed.algorithm, Algorithm::Hcompress, "{spec:?}");
+            assert_eq!(parsed.tiles, tiles, "{spec:?}");
+            assert_eq!(parsed.hcompress_scale, scale, "{spec:?}");
+            assert_eq!(parsed.hcompress_smooth, smooth, "{spec:?}");
+        }
+        // cfitsio takes a scale for any algorithm.
+        assert_eq!(parse("; s 2").unwrap().algorithm, Algorithm::Rice);
+        for bad in [" P", "; qz 4", "; s x", " R x,y"] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
     }
@@ -248,6 +290,6 @@ mod tests {
         let (path, spec) = split_path(Path::new("dir/a.fits[1]")).unwrap();
         assert_eq!(path, Path::new("dir/a.fits[1]"));
         assert!(spec.is_none());
-        assert!(split_path(Path::new("a.fits[compress H]")).is_err());
+        assert!(split_path(Path::new("a.fits[compress P]")).is_err());
     }
 }

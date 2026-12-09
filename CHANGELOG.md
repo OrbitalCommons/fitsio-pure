@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`HCOMPRESS_1` tile-compressed writing.** (#222) `Algorithm::Hcompress` and `TileCompression::hcompress()` select a new encoder, a port of cfitsio's `fits_hcompress.c` (R. White, STScI). Integer images (`u8`, `i8`, `i16`, `u16`, `i32`, `u32`) are compressed as they are. `f32`/`f64` images are first quantized and dithered as for Rice, with per-tile `ZSCALE`/`ZZERO`, the lossless gzip fallback and `ZBLANK` nulls. Options:
+  - **`TileCompression::hcompress_scale(f32)`**, `ZVAL1`, as `fpack -h -s` takes it. 0 is lossless. A positive scale is a multiple of each tile's noise (cfitsio's smallest non-zero MAD estimate). A negative one is an absolute scale.
+  - **`TileCompression::hcompress_smooth(bool)`**, `ZVAL2`, asks readers to smooth lossy tiles as they decode.
+  - **Tiles follow cfitsio's `HCOMPRESS_1` rules.** Without a tiling, tiles are whole rows: the whole image up to 30 rows, otherwise 16 or a nearby count that leaves at least 4 rows in the last tile. Tiles need exactly two dimensions longer than one pixel, each at least 4, and a tile dimension that would leave 1 to 3 pixels at the image edge is enlarged as cfitsio enlarges it. The other algorithms keep one row per tile by default.
+  - **compat's `"file.fits[compress …]"` takes `H` and `HS` (smoothed), and the `s SCALE` option**, as cfitsio's `ffparsecompspec` does.
+
+  Verified against cfitsio:
+  - **Byte-identical tiles:**
+    - every tile matches `fpack` 4.6.4 for `u8`/`i16`/`i32` at scales 0, 1, 2.5, 8, −20 and −3.5, and for `f32` with NaNs at `-q 4`/`-q 16` and the same scales;
+    - in compat-parity, every data unit matches cfitsio's `[compress H…; s N]` for `u8`/`i16`/`u16`/`i32`/`f32`/`f64`, with default, explicit and enlarged tiles, lossless, noise-relative and absolute scales, and smoothing.
+  - **New fixtures:** seven `fpack`-written fixtures in fits-test-cases `tile-compression/hcenc_*` are reproduced byte for byte from their uncompressed frames. The frames are non-square 97 × 61, with negative sky, saturated stars, NaNs and partial edge tiles. They cover 2-D 40 × 24 tiles, and 32 × 20 tiles that grow to 33 × 21.
+  - **Reading back:** lossless output reads back pixel-exact. funpack, astropy and our decoder read our output as they read fpack's, with these exceptions, all shared by fpack's own files:
+    - astropy wraps lossy 8- and 16-bit values that overshoot next to saturated cores, where cfitsio and fitsio-pure clip them;
+    - funpack refuses lossy `u8` that overshoots;
+    - cfitsio's lossy HCOMPRESS of quantized floats loses NaNs, decoding them as about 2e9.
+
 ## 0.29.0
 
 A minor release that changes `Wcs::world_to_pixel`'s results for SIP headers with `AP`/`BP` (#219). There is no API break.
