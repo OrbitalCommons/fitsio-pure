@@ -444,24 +444,40 @@ pub(crate) fn strip_hierarch(name: &str) -> &str {
     }
 }
 
-/// The cards for `HIERARCH name = value`, laid out as cfitsio writes them.
+/// The cards for `HIERARCH name = value` (ESO's convention for keyword names
+/// longer than 8 characters or containing spaces), laid out as cfitsio
+/// writes them, ready to add to a header.
 ///
-/// A value that fits one card is written as `ffpkys` writes it: strings
-/// follow `= ` directly, other values end at column 30 when they fit, and
-/// the `=` loses its leading blank when that is what makes the value fit. A
-/// longer string is continued over `CONTINUE` cards as `ffpkls` lays it out
-/// (see [`long_string_texts`]). A comment goes after ` / `, from column 32
-/// when the value ends by column 30, cut to fit the card.
+/// `name` may carry a `HIERARCH ` prefix or not: `"ESO DET NDIT"` and
+/// `"HIERARCH ESO DET NDIT"` give the same cards. Any [`Value`] can be
+/// written:
+///
+/// - A value that fits one card is laid out as `ffpkys`/`ffpkyj` lay it out:
+///   strings follow `= ` directly, other values end at column 30 when they
+///   fit, and the `=` loses its leading blank when that is what makes the
+///   value fit.
+/// - A string too long for one card is continued over `CONTINUE` cards in
+///   the long-string convention, as `ffpkls` lays it out. A header holding
+///   one should also have the `LONGSTRN` cards that announce the convention.
+/// - A comment goes after ` / `, from column 32 when the value ends by
+///   column 30, and is cut to fit the card.
 ///
 /// Each card keeps its keyword (`HIERARCH` or `CONTINUE`), with the rest of
-/// its text in `comment`, the shape [`parse_card`] gives the cards it reads.
-/// A name too long to leave room for the value is an error.
-#[cfg(feature = "compat")]
-pub(crate) fn hierarch_cards(
-    name: &str,
-    value: &Value,
-    comment: Option<&str>,
-) -> Result<Vec<Card>> {
+/// its text in `comment`, the shape [`parse_card`] gives the cards it reads,
+/// so [`hierarch`] and [`find_hierarch`] read them back. A name too long to
+/// leave room for the value is [`Error::InvalidValue`].
+///
+/// ```
+/// use fitsio_pure::header::{find_hierarch, hierarch_cards};
+/// use fitsio_pure::value::Value;
+///
+/// let cards = hierarch_cards("ESO DET NDIT", &Value::Integer(42), Some("frames")).unwrap();
+/// assert_eq!(
+///     find_hierarch(&cards, "HIERARCH ESO DET NDIT"),
+///     Some((Value::Integer(42), Some("frames".to_string())))
+/// );
+/// ```
+pub fn hierarch_cards(name: &str, value: &Value, comment: Option<&str>) -> Result<Vec<Card>> {
     let name = strip_hierarch(name);
     let lead = Lead::Hierarch(name);
     let room = first_card_room(&lead).ok_or(Error::InvalidValue)?;
@@ -505,7 +521,6 @@ pub(crate) fn hierarch_cards(
 pub(crate) enum Lead<'a> {
     Keyword(&'a [u8; 8]),
     /// The name without its `HIERARCH ` prefix.
-    #[cfg_attr(not(feature = "compat"), allow(dead_code))]
     Hierarch(&'a str),
 }
 
@@ -1190,6 +1205,55 @@ mod parse_tests {
         block.resize(BLOCK_SIZE, b' ');
         let parsed = parse_header_blocks(&block).unwrap();
         assert!(parsed.iter().any(|c| c.keyword_str() == "date-obs"));
+    }
+
+    /// `hierarch_cards` writes cards that read back, through serialized
+    /// bytes, as the values they were given: every value type, long strings
+    /// over `CONTINUE` cards, quotes, and a name given with its prefix.
+    #[test]
+    fn hierarch_cards_round_trip() {
+        // Trailing blanks aren't significant in FITS strings, so none here.
+        let long = "a 'quoted' value ".repeat(14).trim_end().to_string();
+        let cases = [
+            ("ESO DET NDIT", Value::Integer(-42), Some("frames")),
+            ("HIERARCH ESO TEL TEMP", Value::Float(1.5), Some("degC")),
+            ("ESO OBS DONE", Value::Logical(true), None),
+            (
+                "CAMERA SERIAL NUMBER",
+                Value::String("SN-0042".into()),
+                Some("serial"),
+            ),
+            (
+                "ESO OBS LONGSTR",
+                Value::String(long.clone()),
+                Some("a long string"),
+            ),
+            ("ESO OBS LONGNC", Value::String(long.clone()), None),
+            (
+                "A.VERY.LONG.KEYWORD.NAME.FROM.A.CAMERA.DRIVER",
+                Value::Integer(7),
+                None,
+            ),
+        ];
+        let mut cards = Vec::new();
+        for (name, value, comment) in &cases {
+            cards.extend(hierarch_cards(name, value, *comment).unwrap());
+        }
+        cards.push(Card {
+            keyword: *b"END     ",
+            value: None,
+            comment: None,
+        });
+        let bytes = serialize_header(&cards).unwrap();
+        let read = parse_header_blocks(&bytes).unwrap();
+        for (name, value, comment) in cases {
+            let (got, got_comment) = find_hierarch(&read, name).unwrap();
+            assert_eq!(got, value, "{name}");
+            assert_eq!(got_comment.as_deref(), comment, "{name}");
+        }
+        assert!(read.iter().any(|c| c.keyword_str() == "CONTINUE"));
+        // No room for a value after a 74-character name.
+        assert!(hierarch_cards(&"N".repeat(74), &Value::Integer(1), None).is_err());
     }
 
     /// `hierarch` reads a `HIERARCH` card's name, value and comment, which
