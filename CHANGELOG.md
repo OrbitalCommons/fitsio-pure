@@ -19,6 +19,7 @@
     - astropy wraps lossy 8- and 16-bit values that overshoot next to saturated cores, where cfitsio and fitsio-pure clip them;
     - funpack refuses lossy `u8` that overshoots;
     - cfitsio's lossy HCOMPRESS of quantized floats loses NaNs, decoding them as about 2e9.
+- **`header::hierarch_cards` is public and in core**, no longer only built with `compat`. (#225) It builds the cards for a `HIERARCH` keyword (a name longer than 8 characters or containing spaces), with or without a `HIERARCH ` prefix on the name. Any value type works, and long strings continue over `CONTINUE` cards. The layout is cfitsio's (`ffpkys`/`ffpkls`): the result matches the `HIERARCH` cards cfitsio 4.3.1 wrote in fits-test-cases `cfitsio-writer/` byte for byte, as compat's `write_key`, which uses it, already matched cfitsio. The cards read back through `header::hierarch`/`find_hierarch`. astropy 8.0.1 reads integer, float, logical, short and long string values with their comments, and verifies the header without warnings.
 
 ## 0.29.0
 
