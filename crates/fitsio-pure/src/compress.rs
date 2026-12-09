@@ -70,6 +70,9 @@ pub enum Algorithm {
     Rice,
     /// `GZIP_1`: DEFLATE of each tile's big-endian pixel bytes.
     Gzip,
+    /// `HCOMPRESS_1`: an H-transform of each 2-D tile, lossless or, with a
+    /// [scale](TileCompression::hcompress_scale), lossy.
+    Hcompress,
 }
 
 /// How an image is cut into tiles.
@@ -163,11 +166,15 @@ impl Quantize {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TileCompression {
     algorithm: Algorithm,
-    tiling: Tiling,
+    /// `None` for the algorithm's default: one row per tile, or for
+    /// `HCOMPRESS_1`, cfitsio's choice of 2-D tiles.
+    tiling: Option<Tiling>,
     gzip_level: u8,
     /// `GZIP_2`: shuffle each tile's bytes before compressing.
     shuffle: bool,
     quantize: Option<Quantize>,
+    hcompress_scale: f32,
+    hcompress_smooth: bool,
 }
 
 impl TileCompression {
@@ -189,14 +196,29 @@ impl TileCompression {
         Self::gzip().shuffle(true)
     }
 
+    /// `HCOMPRESS_1`, lossless (scale 0) and unsmoothed, floats quantized
+    /// with [`Quantize::new`].
+    ///
+    /// Without a tiling, tiles are whole rows, as many as cfitsio chooses:
+    /// the whole image up to 30 rows, otherwise 16 or a nearby count that
+    /// leaves at least 4 rows in the last tile. Tiles must have exactly two
+    /// dimensions longer than one pixel, each at least 4; a tile dimension
+    /// that would leave fewer than 4 pixels in the last tile along it is
+    /// enlarged as cfitsio enlarges it.
+    pub fn hcompress() -> Self {
+        Self::new(Algorithm::Hcompress)
+    }
+
     /// `algorithm` with the defaults above.
     pub fn new(algorithm: Algorithm) -> Self {
         TileCompression {
             algorithm,
-            tiling: Tiling::Rows(1),
+            tiling: None,
             gzip_level: 1,
             shuffle: false,
             quantize: Some(Quantize::new()),
+            hcompress_scale: 0.0,
+            hcompress_smooth: false,
         }
     }
 
@@ -207,19 +229,38 @@ impl TileCompression {
 
     /// Tiles of `rows` whole image rows.
     pub fn tile_rows(mut self, rows: usize) -> Self {
-        self.tiling = Tiling::Rows(rows);
+        self.tiling = Some(Tiling::Rows(rows));
         self
     }
 
     /// Tiles of these dimensions, `NAXIS1` first.
     pub fn tile_dims(mut self, dims: &[usize]) -> Self {
-        self.tiling = Tiling::Dims(dims.to_vec());
+        self.tiling = Some(Tiling::Dims(dims.to_vec()));
         self
     }
 
     /// The tiling.
     pub fn tiling(mut self, tiling: Tiling) -> Self {
-        self.tiling = tiling;
+        self.tiling = Some(tiling);
+        self
+    }
+
+    /// The `HCOMPRESS_1` scale, `ZVAL1`, as fpack's `-s` takes it. 0 is
+    /// lossless. A positive scale is a multiple of each tile's noise, as
+    /// cfitsio estimates it; a negative one is the absolute scale for every
+    /// tile. The transform's coefficients are divided by the tile's scale
+    /// rounded to an integer, so a tile whose scale works out below 1.5 is
+    /// lossless too. Other algorithms ignore it.
+    pub fn hcompress_scale(mut self, scale: f32) -> Self {
+        self.hcompress_scale = scale;
+        self
+    }
+
+    /// Whether readers should smooth lossy `HCOMPRESS_1` tiles as they decode
+    /// them, `ZVAL2` for `SMOOTH`, fpack's `-h -s N` with `HS`. It changes
+    /// only the header. Other algorithms ignore it.
+    pub fn hcompress_smooth(mut self, smooth: bool) -> Self {
+        self.hcompress_smooth = smooth;
         self
     }
 
@@ -390,7 +431,7 @@ fn write_hdu<T: CompressPixel>(
             ));
         }
     }
-    let layout = Layout::new(naxes, &compression.tiling)?;
+    let layout = Layout::new(naxes, compression)?;
     if pixels.len() != layout.pixels() {
         return Err(Error::InvalidHeader("pixel count doesn't match NAXISn"));
     }
@@ -433,40 +474,60 @@ pub struct Layout {
 }
 
 impl Layout {
-    fn new(naxes: &[usize], tiling: &Tiling) -> Result<Self> {
+    fn new(naxes: &[usize], opts: &TileCompression) -> Result<Self> {
         if naxes.is_empty() || naxes.contains(&0) {
             return Err(Error::InvalidHeader(
                 "a tile-compressed image needs at least one non-empty axis",
             ));
         }
-        let ztile: Vec<usize> = match tiling {
-            Tiling::Rows(rows) => {
-                if *rows == 0 {
-                    return Err(Error::InvalidHeader("tiles need at least one row"));
-                }
-                naxes
-                    .iter()
-                    .enumerate()
-                    .map(|(axis, &len)| match axis {
-                        0 => len,
-                        1 => (*rows).min(len),
-                        _ => 1,
-                    })
-                    .collect()
+        let hcompress = opts.algorithm == Algorithm::Hcompress;
+        if hcompress {
+            if naxes.len() < 2 {
+                return Err(Error::UnsupportedCompression(
+                    "HCOMPRESS_1 can't compress 1-dimensional images",
+                ));
             }
-            Tiling::Dims(dims) => {
+            if naxes.iter().filter(|&&len| len >= 4).count() < 2 {
+                return Err(Error::UnsupportedCompression(
+                    "HCOMPRESS_1 needs two image dimensions of at least 4 pixels",
+                ));
+            }
+        }
+        let rows = |rows: usize| -> Vec<usize> {
+            naxes
+                .iter()
+                .enumerate()
+                .map(|(axis, &len)| match axis {
+                    0 => len,
+                    1 => rows,
+                    _ => 1,
+                })
+                .collect()
+        };
+        let mut ztile: Vec<usize> = match &opts.tiling {
+            None if hcompress => rows(hcompress_rows(naxes[1])),
+            None => rows(1),
+            Some(Tiling::Rows(0)) => {
+                return Err(Error::InvalidHeader("tiles need at least one row"));
+            }
+            Some(Tiling::Rows(n)) => rows(*n),
+            Some(Tiling::Dims(dims)) => {
                 if dims.len() > naxes.len() || dims.contains(&0) {
                     return Err(Error::InvalidHeader(
                         "tile dimensions must be non-zero, one per axis at most",
                     ));
                 }
-                naxes
-                    .iter()
-                    .enumerate()
-                    .map(|(axis, &len)| dims.get(axis).copied().unwrap_or(1).min(len))
+                (0..naxes.len())
+                    .map(|axis| dims.get(axis).copied().unwrap_or(1))
                     .collect()
             }
         };
+        if hcompress {
+            hcompress_tile(naxes, &mut ztile)?;
+        }
+        for (tile, &len) in ztile.iter_mut().zip(naxes) {
+            *tile = (*tile).min(len);
+        }
         Ok(Layout {
             naxes: naxes.to_vec(),
             ztile,
@@ -547,6 +608,52 @@ impl Layout {
             }
         }
     }
+}
+
+/// cfitsio's default `HCOMPRESS_1` tile height for an image `naxis2` rows
+/// high: all of them up to 30, otherwise the first of these counts that
+/// doesn't leave 1 to 3 rows in the last tile.
+fn hcompress_rows(naxis2: usize) -> usize {
+    if naxis2 <= 30 {
+        return naxis2;
+    }
+    [16, 24, 20, 30, 28, 26, 22, 18, 14]
+        .into_iter()
+        .find(|&n| naxis2.is_multiple_of(n) || naxis2 % n > 3)
+        .unwrap_or(17)
+}
+
+/// cfitsio's `HCOMPRESS_1` tile checks: exactly two tile dimensions longer
+/// than one pixel, each at least 4, enlarged where the last tile along one
+/// would be 1 to 3 pixels.
+fn hcompress_tile(naxes: &[usize], ztile: &mut [usize]) -> Result<()> {
+    let long: Vec<usize> = (0..ztile.len()).filter(|&i| ztile[i] > 1).collect();
+    if long.len() != 2 {
+        return Err(Error::UnsupportedCompression(
+            "HCOMPRESS_1 tiles must have exactly two dimensions longer than 1",
+        ));
+    }
+    if long.iter().any(|&i| ztile[i] < 4) {
+        return Err(Error::UnsupportedCompression(
+            "HCOMPRESS_1 tile dimensions must be at least 4 pixels",
+        ));
+    }
+    for i in long {
+        let remain = naxes[i] % ztile[i];
+        if remain > 0 && remain < 4 {
+            let tiles = naxes[i] / ztile[i];
+            if tiles > 0 {
+                ztile[i] += remain.div_ceil(tiles);
+            }
+            let remain = naxes[i] % ztile[i];
+            if remain > 0 && remain < 4 {
+                return Err(Error::UnsupportedCompression(
+                    "HCOMPRESS_1 tiles would leave fewer than 4 pixels at the image edge",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One tile's place in the image.
@@ -799,6 +906,7 @@ fn header_cards(
         Algorithm::Rice => "RICE_1",
         Algorithm::Gzip if opts.shuffle => "GZIP_2",
         Algorithm::Gzip => "GZIP_1",
+        Algorithm::Hcompress => "HCOMPRESS_1",
     };
     cards.push(card("ZCMPTYPE", string(zcmptype), "compression algorithm"));
     if tiles.nulls {
@@ -824,6 +932,20 @@ fn header_cards(
             "ZVAL2",
             int(tiles.bytepix),
             "bytes per pixel (1, 2, 4, or 8)",
+        ));
+    }
+    if opts.algorithm == Algorithm::Hcompress {
+        cards.push(card("ZNAME1", string("SCALE"), "HCOMPRESS scale factor"));
+        cards.push(card(
+            "ZVAL1",
+            Value::Float(f64::from(opts.hcompress_scale)),
+            "HCOMPRESS scale factor",
+        ));
+        cards.push(card("ZNAME2", string("SMOOTH"), "HCOMPRESS smooth option"));
+        cards.push(card(
+            "ZVAL2",
+            int(usize::from(opts.hcompress_smooth)),
+            "HCOMPRESS smooth option",
         ));
     }
     if let Some((bzero, comment)) = tiles.bzero {
@@ -857,6 +979,7 @@ fn compress_ints<T: Copy>(
                     }
                     gzip_tile(raw, bytepix, opts)
                 }
+                Algorithm::Hcompress => hcompress_tile_bytes(&values, rect, opts, false),
             };
             Tile {
                 bytes,
@@ -1022,6 +1145,7 @@ fn compress_floats<F: Float>(
                         let raw: Vec<u8> = ints.iter().flat_map(|v| v.to_be_bytes()).collect();
                         gzip_tile(raw, 4, opts)
                     }
+                    Algorithm::Hcompress => hcompress_tile_bytes(&ints, rect, opts, nullcheck),
                 },
                 fallback: false,
                 scale: Some((scale, zero)),
@@ -1042,6 +1166,47 @@ fn compress_floats<F: Float>(
         quantize: Some((Some(quantize.dither), seed)),
         nulls,
     })
+}
+
+/// `HCOMPRESS_1` one tile of stored integers, [`NULL_VALUE`] marking nulls
+/// when `nullcheck` is set, as cfitsio's `imcomp_compress_tile` does.
+fn hcompress_tile_bytes(
+    values: &[i32],
+    rect: &TileRect,
+    opts: &TileCompression,
+    nullcheck: bool,
+) -> Vec<u8> {
+    let (cols, rows) = rect.rows();
+    let scale = hcompress_scale(opts.hcompress_scale, values, cols, rows, nullcheck);
+    let wide: Vec<i64> = values.iter().map(|&v| i64::from(v)).collect();
+    crate::hcompress::compress(&wide, cols, rows, scale)
+}
+
+/// A tile's integer `HCOMPRESS_1` scale: `request` times the smallest
+/// non-zero noise estimate when positive, `-request` when negative, rounded
+/// in cfitsio's mix of `float` and `double`.
+fn hcompress_scale(request: f32, values: &[i32], cols: usize, rows: usize, nullcheck: bool) -> i32 {
+    let scale = if request > 0.0 {
+        let data: Vec<f64> = values
+            .iter()
+            .map(|&v| match nullcheck && v == NULL_VALUE {
+                true => f64::NAN,
+                false => f64::from(v),
+            })
+            .collect();
+        let noise = noise5(&data, cols, rows, nullcheck);
+        let mut noise3 = noise.noise3;
+        if noise.noise2 != 0.0 && noise.noise2 < noise3 {
+            noise3 = noise.noise2;
+        }
+        if noise.noise5 != 0.0 && noise.noise5 < noise3 {
+            noise3 = noise.noise5;
+        }
+        (f64::from(request) * noise3) as f32
+    } else {
+        -request
+    };
+    (f64::from(scale) + 0.5) as i32
 }
 
 /// Gzip one tile of big-endian `width`-byte pixels, shuffled first for
@@ -1404,14 +1569,14 @@ fn quick_select<F: Float>(arr: &mut [F]) -> F {
 }
 
 /// cfitsio's `output_nbits` bit packer.
-struct BitWriter {
+pub(crate) struct BitWriter {
     out: Vec<u8>,
     buffer: u32,
     bits_to_go: i32,
 }
 
 impl BitWriter {
-    fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         BitWriter {
             out: Vec::with_capacity(capacity),
             buffer: 0,
@@ -1420,7 +1585,7 @@ impl BitWriter {
     }
 
     /// Append the low `n` bits of `bits`, `n` at most 32.
-    fn put(&mut self, bits: u32, mut n: i32) {
+    pub(crate) fn put(&mut self, bits: u32, mut n: i32) {
         let mask = |n: i32| if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
         if self.bits_to_go + n > 32 {
             // Put out the top bits_to_go (1 to 8) bits first.
@@ -1440,7 +1605,7 @@ impl BitWriter {
         }
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(mut self) -> Vec<u8> {
         if self.bits_to_go < 8 {
             self.out
                 .push(self.buffer.wrapping_shl(self.bits_to_go as u32) as u8);
@@ -1573,6 +1738,11 @@ mod tests {
             out.push(base.clone().tile_rows(3));
             out.push(base.tile_dims(&[16, 8]));
         }
+        let hcompress = TileCompression::hcompress();
+        out.push(hcompress.clone());
+        // 23 rows in tiles of 5 would leave 3: cfitsio makes them 6.
+        out.push(hcompress.clone().tile_rows(5));
+        out.push(hcompress.tile_dims(&[16, 8]));
         out
     }
 
@@ -1795,6 +1965,115 @@ mod tests {
                 ImageData::I16(pixels.clone())
             );
         }
+    }
+
+    /// The tile dimensions cfitsio's `imcomp_init_table` picks for
+    /// `HCOMPRESS_1`.
+    #[test]
+    fn hcompress_tiles_follow_cfitsio() {
+        let ztile = |naxes: &[usize], opts: TileCompression| {
+            Layout::new(naxes, &opts).map(|layout| layout.ztile)
+        };
+        let h = TileCompression::hcompress;
+        // The whole image up to 30 rows, then 16 rows or a nearby count.
+        assert_eq!(ztile(&[300, 30], h()).unwrap(), [300, 30]);
+        assert_eq!(ztile(&[300, 203], h()).unwrap(), [300, 16]);
+        // 16 and 24 would leave 2 rows; 20 leaves 10.
+        assert_eq!(ztile(&[300, 50], h()).unwrap(), [300, 20]);
+        // One more than a multiple of every candidate leaves 1 row with each.
+        assert_eq!(
+            hcompress_rows(16 * 24 * 20 * 30 * 28 * 26 * 22 * 18 * 14 + 1),
+            17
+        );
+        // A higher dimension with a default first one.
+        assert_eq!(ztile(&[300, 203, 3], h()).unwrap(), [300, 16, 1]);
+        // Explicit tiles that would leave fewer than 4 pixels grow.
+        assert_eq!(
+            ztile(&[100, 41], h().tile_dims(&[33, 10])).unwrap(),
+            [34, 11]
+        );
+        assert_eq!(ztile(&[100, 41], h().tile_rows(10)).unwrap(), [100, 11]);
+        // Tiles bigger than the image are clipped to it.
+        assert_eq!(
+            ztile(&[50, 20], h().tile_dims(&[64, 64])).unwrap(),
+            [50, 20]
+        );
+        // Two non-trivial tile dimensions, not across the first.
+        assert_eq!(
+            ztile(&[9, 1, 8], h().tile_dims(&[9, 1, 8])).unwrap(),
+            [9, 1, 8]
+        );
+        for (naxes, opts) in [
+            (&[100][..], h()),
+            (&[100, 3][..], h()),
+            (&[100, 100][..], h().tile_rows(1)),
+            (&[100, 100][..], h().tile_dims(&[100, 3])),
+            (&[100, 100, 8][..], h().tile_dims(&[10, 10, 8])),
+            (&[100, 3, 100][..], h().tile_dims(&[10, 16, 1])),
+        ] {
+            assert!(ztile(naxes, opts.clone()).is_err(), "{naxes:?} {opts:?}");
+        }
+    }
+
+    #[test]
+    fn hcompress_writes_its_parameters() {
+        let pixels: Vec<i16> = (0..40 * 12).map(|i| (i * 13 % 200) as i16).collect();
+        let opts = TileCompression::hcompress()
+            .hcompress_scale(2.5)
+            .hcompress_smooth(true);
+        let hdu = compress_image_hdu(&[40, 12], &pixels, &opts, &[]).unwrap();
+        let cards = crate::header::parse_header_blocks(&hdu).unwrap();
+        let value = |key: &str| {
+            cards
+                .iter()
+                .find(|c| c.keyword_str() == key)
+                .and_then(|c| c.value.clone())
+        };
+        assert_eq!(value("ZCMPTYPE"), Some(string("HCOMPRESS_1")));
+        assert_eq!(value("ZNAME1"), Some(string("SCALE")));
+        assert_eq!(value("ZVAL1"), Some(Value::Float(2.5)));
+        assert_eq!(value("ZNAME2"), Some(string("SMOOTH")));
+        assert_eq!(value("ZVAL2"), Some(Value::Integer(1)));
+        assert_eq!(value("ZTILE2"), Some(Value::Integer(12)));
+    }
+
+    /// Lossy tiles read back near the pixels, the scale noise-relative or
+    /// absolute, smoothed or not.
+    #[test]
+    fn lossy_hcompress_stays_near_the_pixels() {
+        let (w, h) = (57, 41);
+        let pixels: Vec<i32> = noisy(w, h).iter().map(|&v| (v * 10.0) as i32).collect();
+        for opts in [
+            TileCompression::hcompress().hcompress_scale(1.5),
+            TileCompression::hcompress().hcompress_scale(-12.0),
+            TileCompression::hcompress()
+                .hcompress_scale(-12.0)
+                .hcompress_smooth(true),
+        ] {
+            let ImageData::I32(back) = read_back(&file_with(&[w, h], &pixels, &opts)) else {
+                panic!()
+            };
+            assert_ne!(back, pixels, "{opts:?}");
+            let worst = back
+                .iter()
+                .zip(&pixels)
+                .map(|(a, b)| (a - b).abs())
+                .max()
+                .unwrap();
+            assert!(worst < 60, "{opts:?}: {worst}");
+        }
+        // Floats: quantized, then compressed.
+        let floats = noisy(w, h);
+        let opts = TileCompression::hcompress().hcompress_scale(1.0);
+        let ImageData::F32(back) = read_back(&file_with(&[w, h], &floats, &opts)) else {
+            panic!()
+        };
+        let worst = back
+            .iter()
+            .zip(&floats)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(worst > 0.0 && worst < 6.0, "{worst}");
     }
 
     #[test]

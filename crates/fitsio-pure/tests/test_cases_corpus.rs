@@ -817,6 +817,86 @@ fn fpack_written_images_decode_as_cfitsio_decodes_them() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// The `HCOMPRESS_1` encoder reproduces the reference `fpack` (CFITSIO
+/// 4.6.4): each uncompressed `hcenc_orig_*` frame, compressed with the
+/// settings fpack was given, gives the data unit of fpack's file, table and
+/// heap, byte for byte, and reads back as cfitsio decodes fpack's file.
+/// The frames are non-square, with negative sky, saturated stars, NaNs in
+/// the floats and partial edge tiles.
+#[test]
+fn hcompress_encoder_reproduces_fpack() {
+    use fitsio_pure::compress::{compress_image_hdu, DitherSeed, Quantize, TileCompression};
+
+    let mut failures = Vec::new();
+    // fpack's arguments: the frame, -s, -t and -q.
+    for (name, original, scale, tiles, q) in [
+        ("hcenc_i16_lossless", "i16", 0.0, None, 4.0),
+        ("hcenc_i16_s2p5", "i16", 2.5, None, 4.0),
+        ("hcenc_u16_sabs40", "u16", -40.0, None, 4.0),
+        ("hcenc_u8_t40x24_s1p5", "u8", 1.5, Some([40, 24]), 4.0),
+        ("hcenc_i32_t32x20_s4", "i32", 4.0, Some([32, 20]), 4.0),
+        ("hcenc_f32_q4_s2p5", "f32", 2.5, None, 4.0),
+        ("hcenc_f64_q16_s0", "f64", 0.0, None, 16.0),
+    ] {
+        let Some((fpack, fpack_fits)) = load(&format!("tile-compression/{name}.fits")) else {
+            return;
+        };
+        let (orig, orig_fits) =
+            load(&format!("tile-compression/hcenc_orig_{original}.fits")).unwrap();
+        let hdu = fpack_fits.get(1).unwrap();
+        let seed = find_keyword_int(&hdu.cards, "ZDITHER0").unwrap_or(1) as u16;
+        let mut opts = TileCompression::hcompress()
+            .hcompress_scale(scale)
+            .quantize(Quantize::new().level(q).seed(DitherSeed::Fixed(seed)));
+        if let Some(dims) = tiles {
+            opts = opts.tile_dims(&dims);
+        }
+        let naxes = [97, 61];
+        let ours = match read_image_data(&orig, orig_fits.primary()).unwrap() {
+            // Stored with BZERO = 32768.
+            ImageData::I16(v) if original == "u16" => {
+                let v: Vec<u16> = v.iter().map(|&s| (s as u16) ^ 0x8000).collect();
+                compress_image_hdu(&naxes, &v, &opts, &[])
+            }
+            ImageData::U8(v) => compress_image_hdu(&naxes, &v, &opts, &[]),
+            ImageData::I16(v) => compress_image_hdu(&naxes, &v, &opts, &[]),
+            ImageData::I32(v) => compress_image_hdu(&naxes, &v, &opts, &[]),
+            ImageData::F32(v) => compress_image_hdu(&naxes, &v, &opts, &[]),
+            ImageData::F64(v) => compress_image_hdu(&naxes, &v, &opts, &[]),
+            other => panic!("{name}: {other:?}"),
+        }
+        .unwrap();
+        let mut file = fpack[..hdu.header_start].to_vec();
+        file.extend(ours);
+        let ours_fits = parse_fits(&file).unwrap();
+        let ours_hdu = ours_fits.get(1).unwrap();
+        let unit = |bytes: &[u8], h: &fitsio_pure::hdu::Hdu| bytes[h.data_start..].to_vec();
+        if unit(&file, ours_hdu) != unit(&fpack, hdu) {
+            failures.push(format!("{name}: data unit differs from fpack's"));
+            continue;
+        }
+
+        let expected: Vec<f64> =
+            std::fs::read(corpus_file(&format!("tile-compression/{name}.expected")).unwrap())
+                .unwrap()
+                .chunks_exact(8)
+                .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+        let decoded = read_image_physical(&file, ours_hdu).unwrap();
+        let differing = decoded
+            .iter()
+            .zip(&expected)
+            .filter(|(d, e)| d != e && !(d.is_nan() && e.is_nan()))
+            .count();
+        if decoded.len() != expected.len() || differing > 0 {
+            failures.push(format!(
+                "{name}: {differing} pixels differ from cfitsio's decode"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A table whose heap follows a gap (`THEAP = 108`, `PCOUNT = 112`) reads
 /// the same from its data unit alone as from the whole file (#199).
 #[test]

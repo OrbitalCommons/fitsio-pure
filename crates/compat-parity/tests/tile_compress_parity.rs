@@ -462,7 +462,16 @@ fn compat_compress_spec_matches_cfitsio() {
         .collect();
     let floats = noisy();
     let dir = tempfile::tempdir().unwrap();
-    for spec in ["", " R 16,8", " G", " G 16,8; q 8", " R; q0 2"] {
+    for spec in [
+        "",
+        " R 16,8",
+        " G",
+        " G 16,8; q 8",
+        " R; q0 2",
+        " H",
+        " HS 16,8; s 2.5",
+        " H 32,10; q 8, s -12",
+    ] {
         let (c, p) = (dir.path().join("c.fits"), dir.path().join("p.fits"));
         let _ = std::fs::remove_file(&c);
         let _ = std::fs::remove_file(&p);
@@ -530,9 +539,147 @@ fn compat_compress_spec_matches_cfitsio() {
             (ints, floats)
         };
         assert_eq!(read(&c), read(&p), "[compress{spec}]");
-        assert_eq!(read(&p).0, ints);
+        if !spec.contains("s ") {
+            assert_eq!(read(&p).0, ints, "[compress{spec}]");
+        }
     }
 }
+
+/// HCOMPRESS pixels: a sloped, noisy sky below zero in places, with stars
+/// up to and at the type's maximum, as `max` scales them.
+///
+/// The noise is kept modest: cfitsio sizes its HCOMPRESS output buffer at
+/// 2.2 bytes a pixel (4.4 above 16 bits) and overruns it on noisier small
+/// tiles, corrupting its heap.
+fn sky(max: f64, min: f64) -> Vec<f64> {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut uniform = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let stars: Vec<(f64, f64, f64)> = (0..6)
+        .map(|_| (uniform() * W as f64, uniform() * H as f64, uniform()))
+        .collect();
+    (0..W * H)
+        .map(|i| {
+            let (x, y) = ((i % W) as f64, (i / W) as f64);
+            let noise: f64 = (0..4).map(|_| uniform()).sum::<f64>() - 2.0;
+            let sigma = (0.002 * max).max(3.0);
+            let mut v = 0.01 * max + sigma * noise + 0.0005 * max * (x - y);
+            for &(sx, sy, amp) in &stars {
+                let r2 = (x - sx).powi(2) + (y - sy).powi(2);
+                v += 2.0 * max * amp * (-r2 / 4.0).exp();
+            }
+            v.clamp(min, max)
+        })
+        .collect()
+}
+
+/// `[compress H …]` with our options: default and explicit 2-D tiles, one
+/// enlarged as cfitsio enlarges it (23 rows in 10s would leave 3), lossless,
+/// noise-relative and absolute scales, and smoothing.
+fn hcompress_codecs() -> Vec<(&'static str, TileCompression)> {
+    let seed = Quantize::new().seed(DitherSeed::Fixed(SEED as u16));
+    let h = || TileCompression::hcompress().quantize(seed);
+    vec![
+        ("H", h()),
+        ("H 16,8", h().tile_dims(&[16, 8])),
+        ("H 32,10", h().tile_dims(&[32, 10])),
+        ("H; s 2.5", h().hcompress_scale(2.5)),
+        (
+            "HS 16,8; s 2.5",
+            h().tile_dims(&[16, 8])
+                .hcompress_scale(2.5)
+                .hcompress_smooth(true),
+        ),
+        (
+            "H 32,10; s -12",
+            h().tile_dims(&[32, 10]).hcompress_scale(-12.0),
+        ),
+    ]
+}
+
+macro_rules! hcompress_parity {
+    ($name:ident, $t:ty, $image_type:expr, $max:expr, $min:expr) => {
+        #[test]
+        fn $name() {
+            let pixels: Vec<$t> = sky($max as f64, $min as f64)
+                .iter()
+                .map(|&v| v as $t)
+                .collect();
+            let dir = tempfile::tempdir().unwrap();
+            for (spec, opts) in hcompress_codecs() {
+                let (c, p) = (dir.path().join("c.fits"), dir.path().join("p.fits"));
+                let _ = std::fs::remove_file(&c);
+                cfitsio_writes(&c, spec, $image_type, &pixels);
+                pure_writes(&p, &opts, &pixels);
+                let what = format!("{} [compress {spec}]", stringify!($t));
+                assert_same_tiles(&c, &p, false, &what);
+                assert!(
+                    image_data_unit(&c) == image_data_unit(&p),
+                    "{what}: data unit"
+                );
+                // cfitsio refuses lossy 8-bit tiles whose decoded values
+                // overshoot the type, its own as much as ours.
+                let read = |path: &Path| -> Option<Vec<$t>> {
+                    let mut f = CFits::open(path).unwrap();
+                    let hdu = f.hdu("SCI").unwrap();
+                    hdu.read_image(&mut f).ok()
+                };
+                let from_p = read(&p);
+                assert_eq!(read(&c), from_p, "{what}");
+                if !spec.contains("s ") && stringify!($t).starts_with(['i', 'u']) {
+                    assert_eq!(from_p, Some(pixels.clone()), "{what}: lossless");
+                }
+            }
+        }
+    };
+}
+
+hcompress_parity!(
+    u8_hcompress_matches_cfitsio,
+    u8,
+    ImageType::UnsignedByte,
+    255,
+    0
+);
+hcompress_parity!(
+    i16_hcompress_matches_cfitsio,
+    i16,
+    ImageType::Short,
+    32767,
+    -32768
+);
+hcompress_parity!(
+    u16_hcompress_matches_cfitsio,
+    u16,
+    ImageType::UnsignedShort,
+    65535,
+    0
+);
+hcompress_parity!(
+    i32_hcompress_matches_cfitsio,
+    i32,
+    ImageType::Long,
+    i32::MAX,
+    i32::MIN
+);
+hcompress_parity!(
+    f32_hcompress_matches_cfitsio,
+    f32,
+    ImageType::Float,
+    5000,
+    -5000
+);
+hcompress_parity!(
+    f64_hcompress_matches_cfitsio,
+    f64,
+    ImageType::Double,
+    5000,
+    -5000
+);
 
 /// Gzip tiles inflated, Rice tiles as they are.
 fn inflate_or_same(bytes: &[u8], spec: &str) -> Vec<u8> {

@@ -31,6 +31,7 @@ pub mod extension;
 pub mod groups;
 /// Gzip decompression for whole `.fits.gz` files and gzip tile data.
 pub mod gzip;
+mod hcompress;
 mod hdecompress;
 /// Top-level FITS parsing: HDU discovery and metadata extraction.
 pub mod hdu;
