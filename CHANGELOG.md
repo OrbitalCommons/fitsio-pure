@@ -2,7 +2,12 @@
 
 ## Unreleased
 
-### Fixed
+### Changed
+
+- **Faster reads of files with many HDUs on parallel file systems.** Ported from a patch by Dev Null (@d3v-null, MWATelescope). They measured mwalib reading 12.4 GB of MWAX raw data on Setonix's Lustre: from a cold cache, fitsio-pure took 27.2 s where cfitsio took 13.9 s. With the patch, fitsio-pure is slightly faster than cfitsio.
+  - **Header reads skip the 64 KiB cache.** `FitsFile::open` reads each 2880-byte header block, and the `SIMPLE` check, on its own instead of through the 64 KiB block cache. mwalib reopens a file for every buffer read, so for a 121-HDU file each open read about 8 MB to see 350 kB of headers.
+  - **Bigger single requests for buffer reads.** `read_image_into_buffer` and random-groups reads now read a run of values in one request up to 64 MiB, up from 1 MiB, so an 8 MiB HDU takes one request instead of eight. Their scratch buffer is never larger than the read asked for.
+  - **Measured on a 121-HDU, 512 MB MWAX-shaped file** read HDU by HDU with a reopen per read, as mwalib does: bytes read fell from 1,494 MB to 553 MB, and `pread64` calls from 15,542 to 14,882.
 
 - **Negative counts are errors, not panics.** (#230) `parse_fits` panicked with "capacity overflow" on `NAXIS = -1`. Negative values of these keywords were cast to `usize`: `NAXIS`, `NAXISn`, `PCOUNT`, `GCOUNT`, `TFIELDS`, `ZNAXIS`, `ZNAXISn`, `ZTILEn` and `ZVALn`. They now give `Error::InvalidHeader`, and so does an `NAXIS` over 999. As before, an extension whose header can't be read ends the file at the HDU before it.
 - **A trailing `&` is kept when no `CONTINUE` card follows.** (#230) As in cfitsio's `ffgkls`, `&` marks a continued string only when the next card is a `CONTINUE`. Otherwise it is part of the value, as in the last request-URL card of `vizier/II_278_transit.fits`.

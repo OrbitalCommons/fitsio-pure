@@ -177,7 +177,7 @@ impl FitsFile {
         if file.byte_len() < crate::BLOCK_SIZE {
             return Err(Error::status(sys::READ_ERROR));
         }
-        file.read_at(0, &mut first)?;
+        file.read_sparse_at(0, &mut first)?;
         if &first != b"SIMPLE  " {
             return Err(Error::status(sys::UNKNOWN_REC));
         }
@@ -271,8 +271,13 @@ impl FitsFile {
         }
         let parsed = match &self.storage {
             Storage::Memory(data) => crate::hdu::parse_fits(data)?,
+            // Each header block is read on its own, not with the rest of its
+            // cache block: a file reopened for every read of one of many
+            // HDUs would otherwise read 64 KiB per header to see 2880 bytes.
             Storage::Disk { file, len, .. } => {
-                crate::hdu::parse_fits_headers(*len, |offset, buf| file.read_at(offset, buf))?
+                crate::hdu::parse_fits_headers(*len, |offset, buf| {
+                    file.read_sparse_at(offset, buf)
+                })?
             }
         };
         // A concurrent caller may have won the race; either parse is equivalent,
@@ -962,6 +967,31 @@ mod tests {
 
     use super::*;
     use crate::compat::images::ImageType;
+
+    /// Opening a file reads each header block on its own, not the 64 KiB
+    /// around it: a reader that reopens a file of many HDUs for every read,
+    /// as mwalib does, would otherwise read 64 KiB per header each time.
+    #[test]
+    fn headers_are_read_without_caching_their_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.fits");
+        {
+            let mut f = FitsFile::create(&path).open().unwrap();
+            let desc = ImageDescription {
+                data_type: ImageType::Float,
+                dimensions: &[64, 64],
+            };
+            for i in 0..8 {
+                f.create_image(format!("HDU{i}"), &desc).unwrap();
+            }
+        }
+        let f = FitsFile::open(&path).unwrap();
+        assert_eq!(f.parsed().unwrap().hdus.len(), 9);
+        let Storage::Disk { file, .. } = &f.storage else {
+            panic!("a file on disk");
+        };
+        assert!(file.kept_blocks().is_empty());
+    }
 
     #[test]
     fn from_bytes_reads_what_open_reads() {

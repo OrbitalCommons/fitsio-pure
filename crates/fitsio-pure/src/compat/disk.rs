@@ -104,6 +104,12 @@ impl DiskFile {
         Some(block.1)
     }
 
+    /// The numbers of the blocks kept, most recent first.
+    #[cfg(test)]
+    pub(crate) fn kept_blocks(&self) -> Vec<usize> {
+        self.lock().iter().map(|(n, _)| *n).collect()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(usize, Arc<[u8]>)>> {
         // The blocks are only ever whole, so a panic elsewhere can't leave
         // them inconsistent.
@@ -231,8 +237,7 @@ mod tests {
         let len = 4 * DiskFile::BLOCK + 99;
         let (tmp, bytes) = file_of(len);
         let disk = DiskFile::new(File::open(tmp.path()).unwrap(), len);
-        let kept =
-            |disk: &DiskFile| -> Vec<usize> { disk.lock().iter().map(|(n, _)| *n).collect() };
+        let kept = DiskFile::kept_blocks;
         let mut params = [0; 20];
         for offset in (0..len - 20).step_by(36_884) {
             disk.read_sparse_at(offset, &mut params).unwrap();
