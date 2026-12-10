@@ -243,37 +243,48 @@ pub fn parse_header_blocks(data: &[u8]) -> Result<Vec<Card>> {
 ///
 /// A string ending with `&` followed by one or more CONTINUE cards forms
 /// a single long string. The `&` markers and CONTINUE cards are removed;
-/// the preceding card's value receives the concatenated string.
+/// the preceding card's value receives the concatenated string. As in
+/// cfitsio's `ffgkls`, a trailing `&` is only a continuation marker when a
+/// CONTINUE card follows; otherwise it is part of the value.
 fn merge_continue_cards(cards: &mut Vec<Card>) {
+    let is_continue =
+        |cards: &[Card], k: usize| cards.get(k).is_some_and(|c| c.keyword == KW_CONTINUE);
     let mut i = 0;
     while i < cards.len() {
-        let has_continuation = match &cards[i].value {
-            Some(Value::String(s)) => s.ends_with('&'),
-            _ => false,
-        };
-        if !has_continuation {
+        if let Some((value, comment, continued)) = hierarch_value(cards, i) {
+            if let (Value::String(s), true) = (&value, continued > 0) {
+                // The joined value outgrows the card; `format_cards` splits it
+                // over CONTINUE cards again when written.
+                let (name, _) = hierarch_entry(&cards[i]).expect("a HIERARCH card");
+                let mut text = alloc::format!("{name} = {}", quoted(s, false));
+                if let Some(comment) = comment {
+                    text.push_str(" / ");
+                    text.push_str(&comment);
+                }
+                cards[i].comment = Some(text);
+                cards.drain(i + 1..=i + continued);
+            }
             i += 1;
             continue;
         }
-
-        // Strip trailing '&' from the base string.
         let mut combined = match &cards[i].value {
-            Some(Value::String(s)) => {
-                let mut s = s.clone();
-                s.pop(); // remove '&'
-                s
+            Some(Value::String(s)) if s.ends_with('&') && is_continue(cards, i + 1) => {
+                s[..s.len() - 1].to_string()
             }
-            _ => unreachable!(),
+            _ => {
+                i += 1;
+                continue;
+            }
         };
 
         // Absorb subsequent CONTINUE cards.
         let mut j = i + 1;
-        while j < cards.len() && cards[j].keyword == KW_CONTINUE {
+        while is_continue(cards, j) {
             // CONTINUE cards store their string in the comment field
             // (no `= ` indicator), or sometimes use a value field.
             let cont_str = extract_continue_string(&cards[j]);
-            let ends_with_amp = cont_str.ends_with('&');
-            if ends_with_amp {
+            let continued = cont_str.ends_with('&') && is_continue(cards, j + 1);
+            if continued {
                 combined.push_str(&cont_str[..cont_str.len() - 1]);
             } else {
                 combined.push_str(&cont_str);
@@ -282,7 +293,7 @@ fn merge_continue_cards(cards: &mut Vec<Card>) {
                 cards[i].comment = Some(comment);
             }
             j += 1;
-            if !ends_with_amp {
+            if !continued {
                 break;
             }
         }
@@ -729,13 +740,17 @@ const CONTINUED_STRING: usize = MAX_CARD_STRING - 1;
 /// long-string convention, laid out as cfitsio's `fits_write_key_longstr`
 /// (`ffpkls`) lays it out; see [`long_string_texts`].
 fn format_cards(card: &Card) -> Vec<[u8; CARD_SIZE]> {
-    let long = match &card.value {
-        Some(Value::String(s)) if escaped_len(s) > MAX_CARD_STRING => s,
-        _ => return vec![format_card(card)],
+    let texts = match &card.value {
+        Some(Value::String(s)) if escaped_len(s) > MAX_CARD_STRING => {
+            long_string_texts(&Lead::Keyword(&card.keyword), s, card.comment.as_deref())
+                .expect("a standard keyword leaves room for a value")
+        }
+        _ => match hierarch_long_string(card) {
+            Some(texts) => texts,
+            None => return vec![format_card(card)],
+        },
     };
-    let lead = Lead::Keyword(&card.keyword);
-    long_string_texts(&lead, long, card.comment.as_deref())
-        .expect("a standard keyword leaves room for a value")
+    texts
         .iter()
         .map(|text| {
             let mut buf = [b' '; CARD_SIZE];
@@ -743,6 +758,19 @@ fn format_cards(card: &Card) -> Vec<[u8; CARD_SIZE]> {
             buf
         })
         .collect()
+}
+
+/// The card texts of a `HIERARCH` card whose string value doesn't fit one
+/// card, as parsing joins it from its `CONTINUE` cards, or `None`.
+fn hierarch_long_string(card: &Card) -> Option<Vec<String>> {
+    let text = card.comment.as_deref()?;
+    if text.len() + 8 <= CARD_SIZE {
+        return None;
+    }
+    let (name, Value::String(s)) = hierarch_entry(card)? else {
+        return None;
+    };
+    long_string_texts(&Lead::Hierarch(name), &s, hierarch_comment(card).as_deref()).ok()
 }
 
 /// The length of `s` as written in a FITS string, where `'` is doubled.
@@ -1251,7 +1279,10 @@ mod parse_tests {
             assert_eq!(got, value, "{name}");
             assert_eq!(got_comment.as_deref(), comment, "{name}");
         }
-        assert!(read.iter().any(|c| c.keyword_str() == "CONTINUE"));
+        // Long strings are joined into their HIERARCH card, and split again
+        // when written.
+        assert!(!read.iter().any(|c| c.keyword_str() == "CONTINUE"));
+        assert_eq!(serialize_header(&read).unwrap(), bytes);
         // No room for a value after a 74-character name.
         assert!(hierarch_cards(&"N".repeat(74), &Value::Integer(1), None).is_err());
     }
