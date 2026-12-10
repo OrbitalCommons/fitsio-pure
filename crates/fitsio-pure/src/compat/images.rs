@@ -235,7 +235,7 @@ impl<T: ReadPixels> ReadImage for Vec<T> {
 ///
 /// Values are physical, with `BSCALE`/`BZERO` applied, exactly as
 /// [`ReadPixels::read_image`] returns them. An uncompressed image is read from
-/// the file up to 1 MiB at a time and converted into the buffer; a
+/// the file up to 64 MiB at a time and converted into the buffer; a
 /// tile-compressed one is decompressed from its own data unit.
 pub trait ReadImageIntoBuffer: Sized {
     /// Fill `buf` with the image's first `buf.len()` pixels, in the flat,
@@ -327,10 +327,16 @@ fn read_into<T: FromPhysical>(
     }
 }
 
+/// The most bytes [`read_run`] reads from the file at once. On a parallel
+/// file system such as Lustre each request costs a round trip, so a whole
+/// HDU of a few MiB is best read in one; the buffer is never larger than the
+/// run asked for.
+const MAX_RUN_READ: usize = 64 << 20;
+
 /// Fill `out` with `out.len()` contiguous stored values of `bitpix` from
 /// value `first` of the data unit at `data_start`, scaled by `scale`. They
-/// are read from the file up to 1 MiB at a time, as the writers write, and
-/// converted into `out`. A `sparse` run is one whose neighbours won't be
+/// are read from the file in one request when they fit [`MAX_RUN_READ`], and
+/// otherwise that much at a time, and converted into `out`. A `sparse` run is one whose neighbours won't be
 /// read soon (see [`FitsFile::read_sparse_at`]).
 fn read_run<T: FromPhysical>(
     file: &FitsFile,
@@ -342,7 +348,7 @@ fn read_run<T: FromPhysical>(
     sparse: bool,
 ) -> Result<()> {
     let bytes_per_value = crate::image::bytes_per_pixel(bitpix)?;
-    let mut raw = vec![0u8; (out.len() * bytes_per_value).min(1 << 20)];
+    let mut raw = vec![0u8; (out.len() * bytes_per_value).min(MAX_RUN_READ)];
     let block = (raw.len() / bytes_per_value).max(1);
     for (i, out) in out.chunks_mut(block).enumerate() {
         let raw = &mut raw[..out.len() * bytes_per_value];
