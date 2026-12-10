@@ -1,13 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.30.0
+
+A minor release that adds `HCOMPRESS_1` writing, a public `HIERARCH` card builder and cfitsio's noise estimator: the pieces refimage needs to write all its FITS through fitsio-pure. It also brings faster reads of many-HDU files on parallel file systems, from Dev Null's (@d3v-null) Lustre patch, and header-parsing fixes found by a differential against refkv.
+
+Header parsing changes in two visible ways:
+- A `HIERARCH` long string's `CONTINUE` cards no longer appear in `Hdu::cards`; they are joined into their `HIERARCH` card.
+- A string's trailing `&` is now kept when no `CONTINUE` follows.
+
+- **cargo-semver-checks against 0.29.0** (`--all-features`): 202 checks, 201 pass. The one failure is `enum_variant_added` for `compress::Algorithm::Hcompress`, so this is 0.30.0 rather than a patch. Code that matches on `Algorithm` exhaustively needs an arm for it. Everything else is additions.
+- **Checks against this release:**
+  - FastFitsCutter, soar-video, Transit-Detector, serialimage, refimage and AstroBurst pass against it unchanged.
+  - rustafits, which uses `default-features = false` and the old API, builds; its tests pass but for its existing timing test.
 
 ### Changed
 
-- **Faster reads of files with many HDUs on parallel file systems.** Ported from a patch by Dev Null (@d3v-null, MWATelescope). They measured mwalib reading 12.4 GB of MWAX raw data on Setonix's Lustre: from a cold cache, fitsio-pure took 27.2 s where cfitsio took 13.9 s. With the patch, fitsio-pure is slightly faster than cfitsio.
+- **Faster reads of files with many HDUs on parallel file systems.** (#232) Ported from a patch by Dev Null (@d3v-null, MWATelescope). They measured mwalib reading 12.4 GB of MWAX raw data on Setonix's Lustre: from a cold cache, fitsio-pure took 27.2 s where cfitsio took 13.9 s. With the patch, fitsio-pure is slightly faster than cfitsio.
   - **Header reads skip the 64 KiB cache.** `FitsFile::open` reads each 2880-byte header block, and the `SIMPLE` check, on its own instead of through the 64 KiB block cache. mwalib reopens a file for every buffer read, so for a 121-HDU file each open read about 8 MB to see 350 kB of headers.
   - **Bigger single requests for buffer reads.** `read_image_into_buffer` and random-groups reads now read a run of values in one request up to 64 MiB, up from 1 MiB, so an 8 MiB HDU takes one request instead of eight. Their scratch buffer is never larger than the read asked for.
   - **Measured on a 121-HDU, 512 MB MWAX-shaped file** read HDU by HDU with a reopen per read, as mwalib does: bytes read fell from 1,494 MB to 553 MB, and `pread64` calls from 15,542 to 14,882.
+
+### Fixed
 
 - **Negative counts are errors, not panics.** (#230) `parse_fits` panicked with "capacity overflow" on `NAXIS = -1`. Negative values of these keywords were cast to `usize`: `NAXIS`, `NAXISn`, `PCOUNT`, `GCOUNT`, `TFIELDS`, `ZNAXIS`, `ZNAXISn`, `ZTILEn` and `ZVALn`. They now give `Error::InvalidHeader`, and so does an `NAXIS` over 999. As before, an extension whose header can't be read ends the file at the HDU before it.
 - **A trailing `&` is kept when no `CONTINUE` card follows.** (#230) As in cfitsio's `ffgkls`, `&` marks a continued string only when the next card is a `CONTINUE`. Otherwise it is part of the value, as in the last request-URL card of `vizier/II_278_transit.fits`.
