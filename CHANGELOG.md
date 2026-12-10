@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Negative counts are errors, not panics.** (#230) `parse_fits` panicked with "capacity overflow" on `NAXIS = -1`. Negative values of these keywords were cast to `usize`: `NAXIS`, `NAXISn`, `PCOUNT`, `GCOUNT`, `TFIELDS`, `ZNAXIS`, `ZNAXISn`, `ZTILEn` and `ZVALn`. They now give `Error::InvalidHeader`, and so does an `NAXIS` over 999. As before, an extension whose header can't be read ends the file at the HDU before it.
+- **A trailing `&` is kept when no `CONTINUE` card follows.** (#230) As in cfitsio's `ffgkls`, `&` marks a continued string only when the next card is a `CONTINUE`. Otherwise it is part of the value, as in the last request-URL card of `vizier/II_278_transit.fits`.
+- **`HIERARCH` long strings are joined when parsed.** (#230) A `HIERARCH` string continued on `CONTINUE` cards becomes one card, as a standard keyword's long string does. Its text holds the whole value, so `hierarch`, `find_hierarch` and `hierarch_entry` read it in one piece. Writing the header splits it over `CONTINUE` cards again, laid out as cfitsio lays it out. compat's `read_key` still gives the first card's part, as cfitsio's `ffgkys` does.
+
 ### Added
 
 - **`HCOMPRESS_1` tile-compressed writing.** (#222) `Algorithm::Hcompress` and `TileCompression::hcompress()` select a new encoder, a port of cfitsio's `fits_hcompress.c` (R. White, STScI). Integer images (`u8`, `i8`, `i16`, `u16`, `i32`, `u32`) are compressed as they are. `f32`/`f64` images are first quantized and dithered as for Rice, with per-tile `ZSCALE`/`ZZERO`, the lossless gzip fallback and `ZBLANK` nulls. Options:

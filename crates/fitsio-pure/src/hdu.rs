@@ -190,6 +190,45 @@ fn card_integer_value(cards: &[Card], keyword: &str) -> Option<i64> {
     })
 }
 
+const NEGATIVE_COUNT: Error =
+    Error::InvalidHeader("NAXIS, NAXISn, PCOUNT, GCOUNT, TFIELDS or a Z- count is negative");
+
+/// A count from a structural keyword (`NAXISn`, `PCOUNT`, `GCOUNT`,
+/// `TFIELDS`, …): `missing` when the card is absent, an error when negative.
+fn card_count(cards: &[Card], keyword: &str, missing: &'static str) -> Result<usize> {
+    let n = card_integer_value(cards, keyword).ok_or(Error::MissingKeyword(missing))?;
+    usize::try_from(n).map_err(|_| NEGATIVE_COUNT)
+}
+
+/// [`card_count`] with `default` for an absent card.
+fn card_count_or(cards: &[Card], keyword: &str, default: usize) -> Result<usize> {
+    match card_integer_value(cards, keyword) {
+        Some(n) => usize::try_from(n).map_err(|_| NEGATIVE_COUNT),
+        None => Ok(default),
+    }
+}
+
+/// `NAXIS` or `ZNAXIS`: 0 to 999, as the standard allows.
+fn card_naxis(cards: &[Card], keyword: &'static str) -> Result<usize> {
+    let naxis = card_count(cards, keyword, keyword)?;
+    if naxis > 999 {
+        return Err(Error::InvalidHeader("NAXIS is more than 999"));
+    }
+    Ok(naxis)
+}
+
+/// The `NAXISn` (or `ZNAXISn`) lengths for `n` from 1 to `naxis`.
+fn card_axes(
+    cards: &[Card],
+    prefix: &str,
+    naxis: usize,
+    missing: &'static str,
+) -> Result<Vec<usize>> {
+    (1..=naxis)
+        .map(|i| card_count(cards, &alloc::format!("{prefix}{i}"), missing))
+        .collect()
+}
+
 fn card_string_value(cards: &[Card], keyword: &str) -> Option<String> {
     cards.iter().find_map(|c| {
         if c.keyword_str() == keyword {
@@ -225,8 +264,7 @@ pub(crate) fn is_primary_hdu(cards: &[Card]) -> bool {
 
 pub(crate) fn compute_data_byte_len(cards: &[Card], is_primary: bool) -> Result<usize> {
     let bitpix = card_integer_value(cards, "BITPIX").ok_or(Error::MissingKeyword("BITPIX"))?;
-    let naxis = card_integer_value(cards, "NAXIS").ok_or(Error::MissingKeyword("NAXIS"))?;
-    let naxis = naxis as usize;
+    let naxis = card_naxis(cards, "NAXIS")?;
 
     if naxis == 0 {
         return Ok(0);
@@ -234,19 +272,12 @@ pub(crate) fn compute_data_byte_len(cards: &[Card], is_primary: bool) -> Result<
 
     let bytes_per_value = (bitpix.unsigned_abs() as usize) / 8;
 
-    let mut dims = Vec::with_capacity(naxis);
-    for i in 1..=naxis {
-        let kw = alloc::format!("NAXIS{}", i);
-        let dim = card_integer_value(cards, &kw).ok_or(Error::MissingKeyword("NAXISn"))? as usize;
-        dims.push(dim);
-    }
+    let dims = card_axes(cards, "NAXIS", naxis, "NAXISn")?;
 
     // Random groups: primary HDU with NAXIS1=0 and GROUPS=T
     if is_primary && dims[0] == 0 && card_logical_value(cards, "GROUPS") == Some(true) {
-        let pcount =
-            card_integer_value(cards, "PCOUNT").ok_or(Error::MissingKeyword("PCOUNT"))? as usize;
-        let gcount =
-            card_integer_value(cards, "GCOUNT").ok_or(Error::MissingKeyword("GCOUNT"))? as usize;
+        let pcount = card_count(cards, "PCOUNT", "PCOUNT")?;
+        let gcount = card_count(cards, "GCOUNT", "GCOUNT")?;
 
         // Product of NAXIS2 * NAXIS3 * ... * NAXISm
         let mut product: usize = 1;
@@ -276,13 +307,13 @@ pub(crate) fn compute_data_byte_len(cards: &[Card], is_primary: bool) -> Result<
     let pcount = if is_primary {
         0
     } else {
-        card_integer_value(cards, "PCOUNT").unwrap_or(0) as usize
+        card_count_or(cards, "PCOUNT", 0)?
     };
 
     let gcount = if is_primary {
         1
     } else {
-        let g = card_integer_value(cards, "GCOUNT").unwrap_or(1) as usize;
+        let g = card_count_or(cards, "GCOUNT", 1)?;
         if g == 0 {
             1
         } else {
@@ -310,21 +341,12 @@ pub(crate) fn compute_data_byte_len(cards: &[Card], is_primary: bool) -> Result<
 pub(crate) fn parse_hdu_info(cards: &[Card], is_primary: bool) -> Result<HduInfo> {
     if is_primary {
         let bitpix = card_integer_value(cards, "BITPIX").ok_or(Error::MissingKeyword("BITPIX"))?;
-        let naxis =
-            card_integer_value(cards, "NAXIS").ok_or(Error::MissingKeyword("NAXIS"))? as usize;
-        let mut naxes = Vec::with_capacity(naxis);
-        for i in 1..=naxis {
-            let kw = alloc::format!("NAXIS{}", i);
-            let dim =
-                card_integer_value(cards, &kw).ok_or(Error::MissingKeyword("NAXISn"))? as usize;
-            naxes.push(dim);
-        }
+        let naxis = card_naxis(cards, "NAXIS")?;
+        let naxes = card_axes(cards, "NAXIS", naxis, "NAXISn")?;
 
         if naxis > 0 && naxes[0] == 0 && card_logical_value(cards, "GROUPS") == Some(true) {
-            let pcount = card_integer_value(cards, "PCOUNT")
-                .ok_or(Error::MissingKeyword("PCOUNT"))? as usize;
-            let gcount = card_integer_value(cards, "GCOUNT")
-                .ok_or(Error::MissingKeyword("GCOUNT"))? as usize;
+            let pcount = card_count(cards, "PCOUNT", "PCOUNT")?;
+            let gcount = card_count(cards, "GCOUNT", "GCOUNT")?;
             return Ok(HduInfo::RandomGroups {
                 bitpix,
                 naxes: naxes[1..].to_vec(),
@@ -341,24 +363,14 @@ pub(crate) fn parse_hdu_info(cards: &[Card], is_primary: bool) -> Result<HduInfo
         "IMAGE" => {
             let bitpix =
                 card_integer_value(cards, "BITPIX").ok_or(Error::MissingKeyword("BITPIX"))?;
-            let naxis =
-                card_integer_value(cards, "NAXIS").ok_or(Error::MissingKeyword("NAXIS"))? as usize;
-            let mut naxes = Vec::with_capacity(naxis);
-            for i in 1..=naxis {
-                let kw = alloc::format!("NAXIS{}", i);
-                let dim =
-                    card_integer_value(cards, &kw).ok_or(Error::MissingKeyword("NAXISn"))? as usize;
-                naxes.push(dim);
-            }
+            let naxis = card_naxis(cards, "NAXIS")?;
+            let naxes = card_axes(cards, "NAXIS", naxis, "NAXISn")?;
             Ok(HduInfo::Image { bitpix, naxes })
         }
         "TABLE" => {
-            let naxis1 = card_integer_value(cards, "NAXIS1")
-                .ok_or(Error::MissingKeyword("NAXIS1"))? as usize;
-            let naxis2 = card_integer_value(cards, "NAXIS2")
-                .ok_or(Error::MissingKeyword("NAXIS2"))? as usize;
-            let tfields = card_integer_value(cards, "TFIELDS")
-                .ok_or(Error::MissingKeyword("TFIELDS"))? as usize;
+            let naxis1 = card_count(cards, "NAXIS1", "NAXIS1")?;
+            let naxis2 = card_count(cards, "NAXIS2", "NAXIS2")?;
+            let tfields = card_count(cards, "TFIELDS", "TFIELDS")?;
             Ok(HduInfo::AsciiTable {
                 naxis1,
                 naxis2,
@@ -366,28 +378,16 @@ pub(crate) fn parse_hdu_info(cards: &[Card], is_primary: bool) -> Result<HduInfo
             })
         }
         "BINTABLE" => {
-            let naxis1 = card_integer_value(cards, "NAXIS1")
-                .ok_or(Error::MissingKeyword("NAXIS1"))? as usize;
-            let naxis2 = card_integer_value(cards, "NAXIS2")
-                .ok_or(Error::MissingKeyword("NAXIS2"))? as usize;
-            let pcount = card_integer_value(cards, "PCOUNT")
-                .ok_or(Error::MissingKeyword("PCOUNT"))? as usize;
-            let tfields = card_integer_value(cards, "TFIELDS")
-                .ok_or(Error::MissingKeyword("TFIELDS"))? as usize;
+            let naxis1 = card_count(cards, "NAXIS1", "NAXIS1")?;
+            let naxis2 = card_count(cards, "NAXIS2", "NAXIS2")?;
+            let pcount = card_count(cards, "PCOUNT", "PCOUNT")?;
+            let tfields = card_count(cards, "TFIELDS", "TFIELDS")?;
 
             if card_logical_value(cards, "ZIMAGE") == Some(true) {
                 let zbitpix =
                     card_integer_value(cards, "ZBITPIX").ok_or(Error::MissingKeyword("ZBITPIX"))?;
-                let znaxis = card_integer_value(cards, "ZNAXIS")
-                    .ok_or(Error::MissingKeyword("ZNAXIS"))? as usize;
-                let mut znaxes = Vec::with_capacity(znaxis);
-                for i in 1..=znaxis {
-                    let kw = alloc::format!("ZNAXIS{}", i);
-                    let dim = card_integer_value(cards, &kw)
-                        .ok_or(Error::MissingKeyword("ZNAXISn"))?
-                        as usize;
-                    znaxes.push(dim);
-                }
+                let znaxis = card_naxis(cards, "ZNAXIS")?;
+                let znaxes = card_axes(cards, "ZNAXIS", znaxis, "ZNAXISn")?;
                 let zcmptype = card_string_value(cards, "ZCMPTYPE")
                     .ok_or(Error::MissingKeyword("ZCMPTYPE"))?;
                 let mut ztile = Vec::with_capacity(znaxis);
@@ -398,11 +398,10 @@ pub(crate) fn parse_hdu_info(cards: &[Card], is_primary: bool) -> Result<HduInfo
                     } else {
                         1
                     };
-                    let val = card_integer_value(cards, &kw).unwrap_or(default as i64) as usize;
-                    ztile.push(val);
+                    ztile.push(card_count_or(cards, &kw, default)?);
                 }
-                let mut blocksize = card_integer_value(cards, "ZVAL1").unwrap_or(32) as usize;
-                let mut rice_bytepix = card_integer_value(cards, "ZVAL2").unwrap_or(4) as usize;
+                let mut blocksize = card_count_or(cards, "ZVAL1", 32)?;
+                let mut rice_bytepix = card_count_or(cards, "ZVAL2", 4)?;
                 // cfitsio compatibility: if blocksize < 16 and bytepix > 8, values are swapped
                 if blocksize < 16 && rice_bytepix > 8 {
                     core::mem::swap(&mut blocksize, &mut rice_bytepix);

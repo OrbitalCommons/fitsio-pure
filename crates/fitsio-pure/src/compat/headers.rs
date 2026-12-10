@@ -168,8 +168,11 @@ fn value_field(file: &FitsFile, hdu: &FitsHdu, name: &str) -> Result<Vec<u8>> {
         }
     }
     let name = crate::header::strip_hierarch(name);
-    for card in &core_hdu.cards {
-        if let Some((key, _)) = crate::header::hierarch_entry(card) {
+    for raw in header.chunks_exact(crate::CARD_SIZE) {
+        let Ok(card) = crate::header::parse_card(raw.try_into().expect("an 80-byte card")) else {
+            continue;
+        };
+        if let Some((key, _)) = crate::header::hierarch_entry(&card) {
             if key.eq_ignore_ascii_case(name) {
                 let text = card.comment.as_deref().unwrap_or("");
                 let after_eq = text.find('=').map_or("", |eq| &text[eq + 1..]);
