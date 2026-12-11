@@ -402,14 +402,6 @@ pub(crate) fn write_commentary(
     file.replace_bytes(header_start..data_start, &header)
 }
 
-/// The `COMMENT` cards cfitsio's `ffplsw` writes after `LONGSTRN`.
-const LONGSTRN_COMMENTS: [&str; 4] = [
-    "  This FITS file may contain long string keyword values that are",
-    "  continued over multiple keywords.  The HEASARC convention uses the &",
-    "  character at the end of each substring which is then continued",
-    "  on the next keyword which has the name CONTINUE.",
-];
-
 /// Write `LONGSTRN = 'OGIP 1.0'` and the `COMMENT` cards that explain the
 /// long-string convention, as cfitsio's `ffplsw` does, unless `LONGSTRN` is
 /// there already.
@@ -425,7 +417,7 @@ pub(crate) fn write_longwarn(file: &mut FitsFile, hdu: &FitsHdu) -> Result<()> {
         crate::value::Value::String("OGIP 1.0".to_string()),
         Some("The HEASARC Long String Convention may be used."),
     )?;
-    for comment in LONGSTRN_COMMENTS {
+    for comment in crate::header::LONGSTRN_COMMENTS {
         write_commentary(file, hdu, "COMMENT", comment)?;
     }
     Ok(())
@@ -1026,5 +1018,19 @@ mod hierarch_tests {
             cards[4],
             "COMMENT   on the next keyword which has the name CONTINUE."
         );
+        // header::longstrn_cards gives the same cards.
+        let mut built = crate::header::longstrn_cards();
+        built.push(crate::header::Card {
+            keyword: *b"END     ",
+            value: None,
+            comment: None,
+        });
+        let bytes = crate::header::serialize_header(&built).unwrap();
+        let built: Vec<String> = bytes
+            .chunks(80)
+            .take(5)
+            .map(|c| String::from_utf8_lossy(c).trim_end().to_string())
+            .collect();
+        assert_eq!(built, cards);
     }
 }

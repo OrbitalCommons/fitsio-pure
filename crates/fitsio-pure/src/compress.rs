@@ -398,9 +398,7 @@ pub fn compress_image_hdu<T: CompressPixel>(
     compression: &TileCompression,
     extra: &[Card],
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    write_hdu(&mut out, naxes, pixels, compression, extra, false)?;
-    Ok(out)
+    Ok(encode_hdu(naxes, pixels, compression, extra, false)?.into_bytes())
 }
 
 #[cfg(feature = "compat")]
@@ -412,16 +410,15 @@ pub(crate) fn compress_primary_image_hdu<T: CompressPixel>(
     compression: &TileCompression,
     extra: &[Card],
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    write_hdu(&mut out, naxes, pixels, compression, extra, true)?;
-    Ok(out)
+    Ok(encode_hdu(naxes, pixels, compression, extra, true)?.into_bytes())
 }
 
 /// Write `pixels` as one tile-compressed image extension to `sink`, as
 /// [`compress_image_hdu`] does, and return the sink.
 ///
 /// The tiles are compressed in memory first, since the header records the
-/// heap's size; only the compressed bytes are held.
+/// heap's size; only the compressed bytes are held, and each tile is freed
+/// once written.
 pub fn write_compressed_image<W: Write, T: CompressPixel>(
     mut sink: W,
     naxes: &[usize],
@@ -429,20 +426,47 @@ pub fn write_compressed_image<W: Write, T: CompressPixel>(
     compression: &TileCompression,
     extra: &[Card],
 ) -> Result<W> {
-    let mut out = Vec::new();
-    write_hdu(&mut out, naxes, pixels, compression, extra, false)?;
-    sink.write_all(&out)?;
+    let hdu = encode_hdu(naxes, pixels, compression, extra, false)?;
+    sink.write_all(&hdu.header)?;
+    sink.write_all(&hdu.rows)?;
+    for tile in hdu.tiles {
+        sink.write_all(&tile.bytes)?;
+    }
+    let padding = padded_byte_len(hdu.data_len) - hdu.data_len;
+    sink.write_all(&vec![0u8; padding])?;
     Ok(sink)
 }
 
-fn write_hdu<T: CompressPixel>(
-    out: &mut Vec<u8>,
+/// A compressed image HDU, its parts not yet joined.
+struct EncodedHdu {
+    header: Vec<u8>,
+    rows: Vec<u8>,
+    tiles: Vec<Tile>,
+    /// The bytes of `rows` and the tiles, unpadded.
+    data_len: usize,
+}
+
+impl EncodedHdu {
+    /// The HDU's bytes, block-padded, freeing each tile as it is copied.
+    fn into_bytes(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.header.len() + padded_byte_len(self.data_len));
+        out.extend_from_slice(&self.header);
+        out.extend_from_slice(&self.rows);
+        for tile in self.tiles {
+            out.extend_from_slice(&tile.bytes);
+        }
+        out.resize(self.header.len() + padded_byte_len(self.data_len), 0);
+        out
+    }
+}
+
+fn encode_hdu<T: CompressPixel>(
     naxes: &[usize],
     pixels: &[T],
     compression: &TileCompression,
     extra: &[Card],
     zsimple: bool,
-) -> Result<()> {
+) -> Result<EncodedHdu> {
     for card in extra {
         if is_structural(card.keyword_str()) {
             return Err(Error::InvalidHeader(
@@ -457,15 +481,14 @@ fn write_hdu<T: CompressPixel>(
     let tiles = T::compress_tiles(pixels, &layout, compression)?;
     let table = tiles.table();
     let cards = header_cards(&layout, compression, &tiles, &table, extra, zsimple);
-    out.extend_from_slice(&serialize_header(&cards)?);
-    let data_start = out.len();
-    out.extend_from_slice(&table.rows);
-    for tile in &tiles.tiles {
-        out.extend_from_slice(&tile.bytes);
-    }
-    let data_len = out.len() - data_start;
-    out.resize(data_start + padded_byte_len(data_len), 0);
-    Ok(())
+    let header = serialize_header(&cards)?;
+    let data_len = table.rows.len() + tiles.tiles.iter().map(|t| t.bytes.len()).sum::<usize>();
+    Ok(EncodedHdu {
+        header,
+        rows: table.rows,
+        tiles: tiles.tiles,
+        data_len,
+    })
 }
 
 /// Keywords the writer sets itself.
@@ -998,7 +1021,7 @@ fn compress_ints<T: Copy>(
                     }
                     gzip_tile(raw, bytepix, opts)
                 }
-                Algorithm::Hcompress => hcompress_tile_bytes(&values, rect, opts, false),
+                Algorithm::Hcompress => hcompress_tile_bytes(values, rect, opts, false),
             };
             Tile {
                 bytes,
@@ -1157,18 +1180,22 @@ fn compress_floats<F: Float>(
             Dither::None => 0,
         };
         let tile = match quantize_tile(&values, nx, ny, nullcheck, quantize.level, row, &table) {
-            Some((ints, scale, zero)) => Tile {
-                bytes: match opts.algorithm {
-                    Algorithm::Rice => rice_encode(&ints, 4),
-                    Algorithm::Gzip => {
-                        let raw: Vec<u8> = ints.iter().flat_map(|v| v.to_be_bytes()).collect();
-                        gzip_tile(raw, 4, opts)
-                    }
-                    Algorithm::Hcompress => hcompress_tile_bytes(&ints, rect, opts, nullcheck),
-                },
-                fallback: false,
-                scale: Some((scale, zero)),
-            },
+            Some((ints, scale, zero)) => {
+                // The float tile isn't needed again; free it before encoding.
+                drop(values);
+                Tile {
+                    bytes: match opts.algorithm {
+                        Algorithm::Rice => rice_encode(&ints, 4),
+                        Algorithm::Gzip => {
+                            let raw: Vec<u8> = ints.iter().flat_map(|v| v.to_be_bytes()).collect();
+                            gzip_tile(raw, 4, opts)
+                        }
+                        Algorithm::Hcompress => hcompress_tile_bytes(ints, rect, opts, nullcheck),
+                    },
+                    fallback: false,
+                    scale: Some((scale, zero)),
+                }
+            }
             None => Tile {
                 bytes: gzip_raw(&values, false),
                 fallback: true,
@@ -1189,16 +1216,24 @@ fn compress_floats<F: Float>(
 
 /// `HCOMPRESS_1` one tile of stored integers, [`NULL_VALUE`] marking nulls
 /// when `nullcheck` is set, as cfitsio's `imcomp_compress_tile` does.
+///
+/// The tile is transformed in place, in 32-bit integers when that can't
+/// overflow (for full-range 16-bit pixels, tiles up to 8192 on a side), and
+/// in a 64-bit copy otherwise. Both give the same bytes.
 fn hcompress_tile_bytes(
-    values: &[i32],
+    mut values: Vec<i32>,
     rect: &TileRect,
     opts: &TileCompression,
     nullcheck: bool,
 ) -> Vec<u8> {
     let (cols, rows) = rect.rows();
-    let scale = hcompress_scale(opts.hcompress_scale, values, cols, rows, nullcheck);
-    let wide: Vec<i64> = values.iter().map(|&v| i64::from(v)).collect();
-    crate::hcompress::compress(&wide, cols, rows, scale)
+    let scale = hcompress_scale(opts.hcompress_scale, &values, cols, rows, nullcheck);
+    if crate::hcompress::fits_i32(&values, cols, rows) {
+        return crate::hcompress::compress(&mut values, cols, rows, scale);
+    }
+    let mut wide: Vec<i64> = values.iter().map(|&v| i64::from(v)).collect();
+    drop(values);
+    crate::hcompress::compress(&mut wide, cols, rows, scale)
 }
 
 /// A tile's integer `HCOMPRESS_1` scale: `request` times the smallest
@@ -1206,14 +1241,18 @@ fn hcompress_tile_bytes(
 /// in cfitsio's mix of `float` and `double`.
 fn hcompress_scale(request: f32, values: &[i32], cols: usize, rows: usize, nullcheck: bool) -> i32 {
     let scale = if request > 0.0 {
-        let data: Vec<f64> = values
-            .iter()
-            .map(|&v| match nullcheck && v == NULL_VALUE {
-                true => f64::NAN,
-                false => f64::from(v),
-            })
-            .collect();
-        let noise = noise5(&data, cols, rows, nullcheck).estimate().best();
+        // Converted a row at a time, not as a copy of the tile.
+        let (nx, ny) = noise_shape(cols, rows);
+        let row = |r: usize| -> Vec<f64> {
+            values[r * nx..][..nx]
+                .iter()
+                .map(|&v| match nullcheck && v == NULL_VALUE {
+                    true => f64::NAN,
+                    false => f64::from(v),
+                })
+                .collect()
+        };
+        let noise = noise5_rows(nx, ny, nullcheck, row).estimate().best();
         (f64::from(request) * noise) as f32
     } else {
         -request
@@ -1385,18 +1424,38 @@ impl NoiseEstimate {
     }
 }
 
+/// An image's noise estimates with the pixel statistics cfitsio's
+/// `fits_img_stats_float` computes alongside them, from [`noise_stats`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoiseStats {
+    /// The noise estimates, as [`estimate_noise`] gives them.
+    pub estimate: NoiseEstimate,
+    /// The smallest non-NaN pixel. With no such pixel, the type's `MAX`.
+    pub min: f64,
+    /// The largest non-NaN pixel. With no such pixel, the type's `MIN`.
+    pub max: f64,
+    /// The non-NaN pixels counted, as cfitsio counts them.
+    pub ngood: usize,
+}
+
 /// A float pixel type cfitsio's noise estimator takes: `f32` or `f64`.
 pub trait NoisePixel: sealed::Sealed + Copy {
     #[doc(hidden)]
-    fn estimate(pixels: &[Self], nx: usize, ny: usize) -> NoiseEstimate;
+    fn stats(pixels: &[Self], nx: usize, ny: usize) -> NoiseStats;
 }
 
 macro_rules! noise_pixel {
     ($t:ty) => {
         impl NoisePixel for $t {
-            fn estimate(pixels: &[Self], nx: usize, ny: usize) -> NoiseEstimate {
+            fn stats(pixels: &[Self], nx: usize, ny: usize) -> NoiseStats {
                 let nullcheck = pixels.iter().any(|v| v.is_nan());
-                noise5(pixels, nx, ny, nullcheck).estimate()
+                let noise = noise5(pixels, nx, ny, nullcheck);
+                NoiseStats {
+                    estimate: noise.estimate(),
+                    min: f64::from(noise.min),
+                    max: f64::from(noise.max),
+                    ngood: noise.ngood,
+                }
             }
         }
     };
@@ -1417,8 +1476,28 @@ noise_pixel!(f64);
 ///
 /// If `pixels` holds fewer than `nx * ny` values.
 pub fn estimate_noise<T: NoisePixel>(pixels: &[T], nx: usize, ny: usize) -> NoiseEstimate {
+    noise_stats(pixels, nx, ny).estimate
+}
+
+/// [`estimate_noise`] with the image's range and non-NaN count, as cfitsio
+/// computes them in the same pass. A quantizer needs the range where the
+/// noise is 0, as on a constant or synthetic image.
+///
+/// ```
+/// use fitsio_pure::compress::noise_stats;
+///
+/// let flat = vec![3.0f32; 64 * 64];
+/// let stats = noise_stats(&flat, 64, 64);
+/// assert_eq!(stats.estimate.best(), 0.0);
+/// assert_eq!((stats.min, stats.max), (3.0, 3.0));
+/// ```
+///
+/// # Panics
+///
+/// If `pixels` holds fewer than `nx * ny` values.
+pub fn noise_stats<T: NoisePixel>(pixels: &[T], nx: usize, ny: usize) -> NoiseStats {
     assert!(pixels.len() >= nx * ny, "fewer than nx * ny pixels");
-    T::estimate(&pixels[..nx * ny], nx, ny)
+    T::stats(&pixels[..nx * ny], nx, ny)
 }
 
 /// Pixel statistics of a tile: non-null count, range and noise estimates.
@@ -1469,13 +1548,30 @@ fn range<F: Float>(array: &[F], nullcheck: bool) -> Noise<F> {
 /// cfitsio's `FnNoise5_float`/`FnNoise5_double`: the 2nd, 3rd and 5th order
 /// median absolute differences of each row, and the median of those over the
 /// rows, with the non-null count and range.
-fn noise5<F: Float>(array: &[F], mut nx: usize, mut ny: usize, nullcheck: bool) -> Noise<F> {
-    if nx < 9 {
-        nx *= ny;
-        ny = 1;
+fn noise5<F: Float>(array: &[F], nx: usize, ny: usize, nullcheck: bool) -> Noise<F> {
+    let (nx, ny) = noise_shape(nx, ny);
+    noise5_rows(nx, ny, nullcheck, |r| &array[r * nx..][..nx])
+}
+
+/// The rows [`noise5`] reads an `nx` by `ny` tile as: one row of the whole
+/// tile when its rows are shorter than 9 pixels.
+fn noise_shape(nx: usize, ny: usize) -> (usize, usize) {
+    match nx < 9 {
+        true => (nx * ny, 1),
+        false => (nx, ny),
     }
+}
+
+/// [`noise5`] of the `ny` rows of `nx` pixels that `row` gives, as shaped by
+/// [`noise_shape`], so a tile can be estimated a row at a time.
+fn noise5_rows<F: Float, R: AsRef<[F]>>(
+    nx: usize,
+    ny: usize,
+    nullcheck: bool,
+    mut row: impl FnMut(usize) -> R,
+) -> Noise<F> {
     if nx < 9 {
-        return range(&array[..nx], nullcheck);
+        return range(row(0).as_ref(), nullcheck);
     }
     let null = |v: F| nullcheck && v.is_nan();
     let mut ngood = 0usize;
@@ -1487,7 +1583,9 @@ fn noise5<F: Float>(array: &[F], mut nx: usize, mut ny: usize, nullcheck: bool) 
     let mut diffs3 = Vec::with_capacity(ny);
     let mut diffs5 = Vec::with_capacity(ny);
 
-    'rows: for row in array.chunks_exact(nx).take(ny) {
+    'rows: for r in 0..ny {
+        let row = row(r);
+        let row = row.as_ref();
         // The first eight valid pixels, each counted as it is found.
         let mut v = [F::ZERO; 9];
         let mut ii = 0;
