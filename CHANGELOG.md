@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.30.1
+
+A patch release with two performance fixes, plus three small helpers refimage was writing itself:
+- compat image reads no longer allocate and fault in a fresh buffer on every read, a regression in 0.30.0 that MWA's reopen-per-read pattern hit hard;
+- `HCOMPRESS_1` writing uses about a third of the memory.
+
+- **cargo-semver-checks against 0.30.0** (`--all-features`, patch release): 229 checks, all pass. The new items are additions.
+- **Checks against this release:**
+  - FastFitsCutter, soar-video, Transit-Detector, serialimage, refimage and AstroBurst pass against it unchanged.
+  - rustafits builds, and its tests pass but for its existing timing test.
 
 ### Fixed
 
