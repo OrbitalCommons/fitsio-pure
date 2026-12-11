@@ -327,17 +327,26 @@ fn read_into<T: FromPhysical>(
     }
 }
 
-/// The most bytes [`read_run`] reads from the file at once. On a parallel
-/// file system such as Lustre each request costs a round trip, so a whole
-/// HDU of a few MiB is best read in one; the buffer is never larger than the
-/// run asked for.
-const MAX_RUN_READ: usize = 64 << 20;
+/// The largest scratch buffer [`read_run`] keeps for reads into a type
+/// narrower than the stored pixels, and so the most it reads at once then.
+const MAX_SCRATCH: usize = 8 << 20;
+
+std::thread_local! {
+    /// [`read_run`]'s scratch buffer, kept between reads: a fresh one per
+    /// read is a fresh set of page faults, and glibc hands a large one back
+    /// to the system on every free.
+    static SCRATCH: core::cell::RefCell<Vec<u8>> = const { core::cell::RefCell::new(Vec::new()) };
+}
 
 /// Fill `out` with `out.len()` contiguous stored values of `bitpix` from
-/// value `first` of the data unit at `data_start`, scaled by `scale`. They
-/// are read from the file in one request when they fit [`MAX_RUN_READ`], and
-/// otherwise that much at a time, and converted into `out`. A `sparse` run is one whose neighbours won't be
-/// read soon (see [`FitsFile::read_sparse_at`]).
+/// value `first` of the data unit at `data_start`, scaled by `scale`. A
+/// `sparse` run is one whose neighbours won't be read soon (see
+/// [`FitsFile::read_sparse_at`]).
+///
+/// When `T` is at least as wide as a stored value, as when an image is read
+/// as its own type, the run is read straight into `out` in one request and
+/// converted in place. Otherwise it is read through a scratch buffer, up to
+/// [`MAX_SCRATCH`] at a time.
 fn read_run<T: FromPhysical>(
     file: &FitsFile,
     data_start: usize,
@@ -348,18 +357,41 @@ fn read_run<T: FromPhysical>(
     sparse: bool,
 ) -> Result<()> {
     let bytes_per_value = crate::image::bytes_per_pixel(bitpix)?;
-    let mut raw = vec![0u8; (out.len() * bytes_per_value).min(MAX_RUN_READ)];
-    let block = (raw.len() / bytes_per_value).max(1);
-    for (i, out) in out.chunks_mut(block).enumerate() {
-        let raw = &mut raw[..out.len() * bytes_per_value];
-        let at = data_start + (first + i * block) * bytes_per_value;
-        match sparse {
-            true => file.read_sparse_at(at, raw)?,
-            false => file.read_at(at, raw)?,
-        }
-        scale.apply_raw(raw, bitpix, out)?;
+    let read = |at: usize, raw: &mut [u8]| match sparse {
+        true => file.read_sparse_at(at, raw),
+        false => file.read_at(at, raw),
+    };
+    let at = data_start + first * bytes_per_value;
+    if core::mem::size_of::<T>() >= bytes_per_value {
+        let stored_len = out.len() * bytes_per_value;
+        read(at, &mut as_bytes_mut(out)[..stored_len])?;
+        return scale.apply_in_place(bitpix, out);
     }
-    Ok(())
+    SCRATCH.with(|scratch| {
+        let mut raw = scratch.borrow_mut();
+        let block = (MAX_SCRATCH / bytes_per_value).min(out.len()).max(1);
+        if raw.len() < block * bytes_per_value {
+            raw.resize(block * bytes_per_value, 0);
+        }
+        for (i, out) in out.chunks_mut(block).enumerate() {
+            let raw = &mut raw[..out.len() * bytes_per_value];
+            read(at + i * block * bytes_per_value, raw)?;
+            scale.apply_raw(raw, bitpix, out)?;
+        }
+        Ok(())
+    })
+}
+
+/// `values`' bytes, to read stored pixels into.
+fn as_bytes_mut<T: FromPhysical>(values: &mut [T]) -> &mut [u8] {
+    // SAFETY: `FromPhysical` is implemented only for primitive integers and
+    // floats, which have no padding and for which any bytes are a value.
+    unsafe {
+        core::slice::from_raw_parts_mut(
+            values.as_mut_ptr().cast::<u8>(),
+            core::mem::size_of_val(values),
+        )
+    }
 }
 
 /// Reads of random-groups (UVFITS) HDUs, as cfitsio's `ffggp*` and `ffgpv*`
@@ -591,8 +623,21 @@ where
     let mut out = vec![T::default(); runs.iter().map(|&(_, count)| count).sum()];
     match &core_hdu.info {
         HduInfo::Primary { bitpix, .. } | HduInfo::Image { bitpix, .. } => {
-            let data = read_runs(file, core_hdu.data_start, *bitpix, &runs)?;
-            scale.apply_data(&data, 0, &mut out)?;
+            let mut rest = &mut out[..];
+            let mut runs = runs.iter().copied().peekable();
+            while let Some((first, mut count)) = runs.next() {
+                // Read runs that follow on from each other in one go.
+                while let Some(&(next, more)) = runs.peek() {
+                    if next != first + count {
+                        break;
+                    }
+                    count += more;
+                    runs.next();
+                }
+                let (run, tail) = rest.split_at_mut(count);
+                read_run(file, core_hdu.data_start, *bitpix, first, scale, run, false)?;
+                rest = tail;
+            }
         }
         _ => {
             let (bytes, local) = file.hdu_data(core_hdu)?;
@@ -671,16 +716,66 @@ impl Scale {
         out: &mut [T],
     ) -> Result<()> {
         for (out, s) in out.iter_mut().zip(stored) {
-            let value = match (s.exact(), self.exact_offset) {
-                (Some(x), Some(offset)) => T::from_exact(x + offset),
-                // Unscaled floats are copied, as cfitsio copies them, so
-                // -0.0 stays -0.0 rather than becoming -0.0 + 0.0 = 0.0.
-                (None, Some(0)) => T::from_scaled(s.float()),
-                _ => T::from_scaled(s.float() * self.bscale + self.bzero),
-            };
-            *out = value.ok_or_else(|| Error::status(sys::NUM_OVERFLOW))?;
+            *out = self.value(s)?;
         }
         Ok(())
+    }
+
+    /// The physical value of stored pixel `s`, as [`Scale::apply`] gives it.
+    fn value<S: Stored, T: FromPhysical>(self, s: S) -> Result<T> {
+        let value = match (s.exact(), self.exact_offset) {
+            (Some(x), Some(offset)) => T::from_exact(x + offset),
+            // Unscaled floats are copied, as cfitsio copies them, so
+            // -0.0 stays -0.0 rather than becoming -0.0 + 0.0 = 0.0.
+            (None, Some(0)) => T::from_scaled(s.float()),
+            _ => T::from_scaled(s.float() * self.bscale + self.bzero),
+        };
+        value.ok_or_else(|| Error::status(sys::NUM_OVERFLOW))
+    }
+
+    /// Replace the big-endian stored pixels of type `bitpix` packed at the
+    /// start of `out`'s bytes with their physical values, in place.
+    ///
+    /// `T` must be at least as wide as a stored pixel. Pixel `i` is stored at
+    /// byte `i * stored` and written at byte `i * size_of::<T>()`, no earlier,
+    /// so going from the last pixel to the first, each is read before
+    /// anything is written over it.
+    fn apply_in_place<T: FromPhysical>(self, bitpix: i64, out: &mut [T]) -> Result<()> {
+        macro_rules! convert {
+            ($s:ty) => {{
+                const WIDTH: usize = core::mem::size_of::<$s>();
+                debug_assert!(core::mem::size_of::<T>() >= WIDTH);
+                let base = out.as_mut_ptr();
+                for i in (0..out.len()).rev() {
+                    let mut stored = [0u8; WIDTH];
+                    // SAFETY: the stored pixel's bytes, `i * WIDTH` from the
+                    // start of `out`, lie within it, as `WIDTH` is no wider
+                    // than `T`. `T` is a primitive number (see `FromPhysical`),
+                    // so `out`'s bytes may be read as bytes.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            base.cast::<u8>().add(i * WIDTH),
+                            stored.as_mut_ptr(),
+                            WIDTH,
+                        );
+                    }
+                    let value = self.value(<$s>::from_be_bytes(stored))?;
+                    // SAFETY: `i` is in bounds; the bytes of the pixels still
+                    // to convert all lie before `out[i]`.
+                    unsafe { base.add(i).write(value) };
+                }
+                Ok(())
+            }};
+        }
+        match bitpix {
+            8 => convert!(u8),
+            16 => convert!(i16),
+            32 => convert!(i32),
+            64 => convert!(i64),
+            -32 => convert!(f32),
+            -64 => convert!(f64),
+            other => Err(Error::Message(format!("unsupported BITPIX: {other}"))),
+        }
     }
 
     /// [`Scale::apply`] to big-endian stored pixels of type `bitpix`.
@@ -724,36 +819,6 @@ impl Scale {
     }
 }
 
-/// Read the stored pixels in `runs`, each `(first pixel, count)` in the flat
-/// `NAXIS1`-fastest order, of an uncompressed image whose data unit starts at
-/// `data_start`. Only those bytes are read from the file.
-fn read_runs(
-    file: &FitsFile,
-    data_start: usize,
-    bitpix: i64,
-    runs: &[(usize, usize)],
-) -> Result<crate::image::ImageData> {
-    let bytes_per_pixel = crate::image::bytes_per_pixel(bitpix)?;
-    let total: usize = runs.iter().map(|&(_, count)| count).sum();
-    let mut raw = vec![0u8; total * bytes_per_pixel];
-    let mut out = &mut raw[..];
-    let mut runs = runs.iter().copied().peekable();
-    while let Some((first, mut count)) = runs.next() {
-        // Read runs that follow on from each other in one go.
-        while let Some(&(next, more)) = runs.peek() {
-            if next != first + count {
-                break;
-            }
-            count += more;
-            runs.next();
-        }
-        let (run, rest) = out.split_at_mut(count * bytes_per_pixel);
-        file.read_at(data_start + first * bytes_per_pixel, run)?;
-        out = rest;
-    }
-    Ok(crate::image::decode_pixels(&raw, bitpix)?)
-}
-
 /// The number of pixels in an image with axis lengths `naxes`.
 fn pixel_count(naxes: &[usize]) -> usize {
     match naxes {
@@ -764,6 +829,9 @@ fn pixel_count(naxes: &[usize]) -> usize {
 
 /// Conversion from a physical pixel value to the requested element type.
 /// `None` means the value does not fit, where cfitsio reports `NUM_OVERFLOW`.
+///
+/// Only primitive integers and floats may implement it: [`read_run`] reads
+/// stored pixels into their bytes.
 trait FromPhysical: Copy + Default {
     fn from_exact(v: i128) -> Option<Self>;
     fn from_scaled(v: f64) -> Option<Self>;
@@ -1379,6 +1447,97 @@ mod tests {
     #[test]
     fn create_and_read_image_i8() {
         roundtrip_unsigned::<i8>(ImageType::Byte, vec![-128, -1, 0, 1, 127]);
+    }
+
+    /// Reads into each type, wider, as wide or narrower than the stored
+    /// pixels (converted in place or through the scratch buffer), give what
+    /// converting the stored bytes gives, from a disk file and from memory,
+    /// for every BITPIX, scaled or not, and in sections that start mid-image.
+    #[test]
+    fn reads_convert_every_bitpix_into_every_type() {
+        use crate::header::{serialize_header, Card};
+        use crate::value::Value;
+        let n = 37usize;
+        let stored: [(i64, Vec<u8>); 6] = [
+            (8, (0..n).map(|i| (i * 7) as u8).collect()),
+            (
+                16,
+                (0..n)
+                    .flat_map(|i| ((i as i16 - 18) * 1800).to_be_bytes())
+                    .collect(),
+            ),
+            (
+                32,
+                (0..n)
+                    .flat_map(|i| ((i as i32 - 18) * 119_304_647).to_be_bytes())
+                    .collect(),
+            ),
+            (
+                64,
+                (0..n)
+                    .flat_map(|i| ((i as i64 - 18) * 512_409_557_603_043_100).to_be_bytes())
+                    .collect(),
+            ),
+            (
+                -32,
+                (0..n)
+                    .flat_map(|i| ((i as f32 - 18.0) * 1.5e3).to_be_bytes())
+                    .collect(),
+            ),
+            (
+                -64,
+                (0..n)
+                    .flat_map(|i| ((i as f64 - 18.0) * 1.0e40).to_be_bytes())
+                    .collect(),
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (bitpix, raw) in &stored {
+            for (bscale, bzero) in [(1.0, 0.0), (1.0, 32768.0), (0.5, -3.0)] {
+                let mut cards = crate::primary::build_primary_header(*bitpix, &[n]).unwrap();
+                for (key, v) in [(*b"BSCALE  ", bscale), (*b"BZERO   ", bzero)] {
+                    cards.push(Card {
+                        keyword: key,
+                        value: Some(Value::Float(v)),
+                        comment: None,
+                    });
+                }
+                cards.push(Card {
+                    keyword: *b"END     ",
+                    value: None,
+                    comment: None,
+                });
+                let mut bytes = serialize_header(&cards).unwrap();
+                bytes.extend_from_slice(raw);
+                bytes.resize(bytes.len().div_ceil(2880) * 2880, 0);
+                let path = dir.path().join(format!("b{bitpix}_{bzero}.fits"));
+                std::fs::write(&path, &bytes).unwrap();
+                let files = [
+                    FitsFile::open(&path).unwrap(),
+                    FitsFile::from_bytes(bytes).unwrap(),
+                ];
+                let scale = Scale::new(bscale, bzero);
+                macro_rules! check {
+                    ($($t:ty),*) => {$(
+                        let mut want = vec![<$t>::default(); n];
+                        let want = scale.apply_raw(raw, *bitpix, &mut want).map(|_| want);
+                        for f in &files {
+                            let hdu = f.primary_hdu().unwrap();
+                            let got: Result<Vec<$t>> = hdu.read_image(f);
+                            let what = format!("BITPIX {bitpix} BZERO {bzero} as {}", stringify!($t));
+                            assert_eq!(got.as_ref().ok(), want.as_ref().ok(), "{what}");
+                            let mut buf = vec![<$t>::default(); n - 5];
+                            let got = read_into(f, &hdu, 5, &mut buf).map(|_| buf);
+                            let width = crate::image::bytes_per_pixel(*bitpix).unwrap();
+                            let mut tail = vec![<$t>::default(); n - 5];
+                            let tail = scale.apply_raw(&raw[5 * width..], *bitpix, &mut tail).map(|_| tail);
+                            assert_eq!(got.ok(), tail.ok(), "{what} from pixel 5");
+                        }
+                    )*};
+                }
+                check!(u8, i8, i16, u16, i32, u32, i64, u64, f32, f64);
+            }
+        }
     }
 
     #[test]

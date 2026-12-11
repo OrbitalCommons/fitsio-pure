@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **compat image reads no longer allocate a buffer per read.** 0.30.0's `read_image_into_buffer` allocated a zeroed staging buffer of up to 64 MiB on every read, and `read_image` held the raw and decoded pixels besides its output. With mwalib's reopen-per-read pattern, glibc handed each buffer back to the system and faulted it in again.
+  - **How reads work now:** when the output type is at least as wide as the stored pixels, as when an image is read as its own type, the bytes are read straight into the output in one request and converted in place, as d3v-null suggested. A narrower type reads through a reused scratch buffer of at most 8 MiB.
+  - **Measured** on a 121-HDU, 512 MB MWAX-shaped file, warm cache, reading HDU by HDU with a reopen per read:
+    - minor faults fell from 244k to 4.2k, and `brk` calls from 241 to 6;
+    - wall time fell from about 1.0 s to 0.43 s, the same as cfitsio (4.98k faults, 0.40–0.49 s);
+    - read calls (15,007) and bytes (553 MB) are unchanged.
+
 ## 0.30.0
 
 A minor release that adds `HCOMPRESS_1` writing, a public `HIERARCH` card builder and cfitsio's noise estimator: the pieces refimage needs to write all its FITS through fitsio-pure. It also brings faster reads of many-HDU files on parallel file systems, from Dev Null's (@d3v-null) Lustre patch, and header-parsing fixes found by a differential against refkv.
