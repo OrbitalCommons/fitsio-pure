@@ -11,6 +11,28 @@
     - wall time fell from about 1.0 s to 0.43 s, the same as cfitsio (4.98k faults, 0.40–0.49 s);
     - read calls (15,007) and bytes (553 MB) are unchanged.
 
+### Changed
+
+- **`HCOMPRESS_1` writing uses about a third of the memory, and is faster.** Measured with refimage writing a 6000 × 4000 image with its whole-plane tile (peak RSS, 0.30.0 → now):
+  - **u16:** 616 → 241 MB, about 2.7 → 2.1 s;
+  - **f32:** 780 → 378 MB, about 3.0 → 2.4 s;
+  - **u8 RGB:** 771 → 396 MB, about 7.0 → 4.1 s.
+
+  The output is byte-identical: the fpack fixtures, the cfitsio parity matrix and these images are unchanged. Three changes make the difference:
+  - **The transform works in place, in 32-bit integers where they can't overflow**, as cfitsio's `fits_hcompress` does for 8- and 16-bit images. Before, each tile was held three times: the gathered `i32` tile and two `i64` copies, about 20 bytes a pixel against 4.
+    - A bound on the transform's growth decides between `i32` and `i64`. It holds for full-range 16-bit tiles up to 8192 pixels on a side, and for quantized floats.
+    - Tiles past the bound are transformed in an `i64` copy, as before.
+  - **Less copying around the transform.** The noise estimate behind a relative `hcompress_scale` converts a row at a time instead of copying the tile to `f64`, and a quantized float tile is freed before encoding.
+  - **`write_compressed_image` streams to its sink.** It writes the header, table and each compressed tile (freed as it goes) to the sink, instead of joining them in a buffer first. `compress_image_hdu` sizes its output exactly.
+
+### Added
+
+- **`header::longstrn_cards()` and `header::needs_longstrn(cards)`.**
+  - `longstrn_cards()` gives the `LONGSTRN = 'OGIP 1.0'` card and its four `COMMENT` cards, as cfitsio's `fits_write_key_longwarn` writes them.
+  - `needs_longstrn(cards)` says whether a header continues a string over `CONTINUE` cards and lacks them. It knows the 68-character threshold, so callers don't need to.
+- **`primary::build_primary_header_extend`**: `build_primary_header` followed by `EXTEND = T`, for a primary HDU that extensions follow.
+- **`compress::noise_stats` and `NoiseStats`**: `estimate_noise` with the image's `min`, `max` and non-NaN count from the same pass. A quantizer needs the range where the noise is 0.
+
 ## 0.30.0
 
 A minor release that adds `HCOMPRESS_1` writing, a public `HIERARCH` card builder and cfitsio's noise estimator: the pieces refimage needs to write all its FITS through fitsio-pure. It also brings faster reads of many-HDU files on parallel file systems, from Dev Null's (@d3v-null) Lustre patch, and header-parsing fixes found by a differential against refkv.

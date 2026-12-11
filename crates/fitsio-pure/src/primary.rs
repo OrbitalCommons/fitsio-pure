@@ -123,6 +123,28 @@ pub(crate) const FITS_DEFINITION_COMMENTS: [&str; 2] = [
     "  and Astrophysics', volume 376, page 359; bibcode: 2001A&A...376..359H",
 ];
 
+/// [`build_primary_header`] followed by `EXTEND = T`, for a primary HDU that
+/// extensions follow, as cfitsio writes it.
+///
+/// ```
+/// use fitsio_pure::primary::build_primary_header_extend;
+/// use fitsio_pure::value::Value;
+///
+/// let cards = build_primary_header_extend(16, &[100, 50]).unwrap();
+/// let extend = cards.last().unwrap();
+/// assert_eq!(extend.keyword_str(), "EXTEND");
+/// assert_eq!(extend.value, Some(Value::Logical(true)));
+/// ```
+pub fn build_primary_header_extend(bitpix: i64, naxes: &[usize]) -> Result<Vec<Card>> {
+    let mut cards = build_primary_header(bitpix, naxes)?;
+    cards.push(Card {
+        keyword: kw(b"EXTEND"),
+        value: Some(Value::Logical(true)),
+        comment: Some(String::from("FITS dataset may contain extensions")),
+    });
+    Ok(cards)
+}
+
 /// Build the minimal set of cards for a primary HDU header.
 pub fn build_primary_header(bitpix: i64, naxes: &[usize]) -> Result<Vec<Card>> {
     if !VALID_BITPIX.contains(&bitpix) {

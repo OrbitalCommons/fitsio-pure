@@ -455,6 +455,59 @@ pub(crate) fn strip_hierarch(name: &str) -> &str {
     }
 }
 
+/// The `COMMENT` cards cfitsio's `ffplsw` writes after `LONGSTRN`.
+pub(crate) const LONGSTRN_COMMENTS: [&str; 4] = [
+    "  This FITS file may contain long string keyword values that are",
+    "  continued over multiple keywords.  The HEASARC convention uses the &",
+    "  character at the end of each substring which is then continued",
+    "  on the next keyword which has the name CONTINUE.",
+];
+
+/// `LONGSTRN = 'OGIP 1.0'` and the four `COMMENT` cards explaining the
+/// long-string convention, as cfitsio's `fits_write_key_longwarn` (`ffplsw`)
+/// writes them, to add to a header that [`needs_longstrn`].
+///
+/// ```
+/// use fitsio_pure::header::{longstrn_cards, needs_longstrn, Card};
+/// use fitsio_pure::value::Value;
+///
+/// let mut cards = vec![Card {
+///     keyword: *b"HISTORY2",
+///     value: Some(Value::String("x".repeat(100))),
+///     comment: None,
+/// }];
+/// assert!(needs_longstrn(&cards));
+/// cards.extend(longstrn_cards());
+/// assert!(!needs_longstrn(&cards));
+/// ```
+pub fn longstrn_cards() -> Vec<Card> {
+    let mut cards = vec![Card {
+        keyword: *b"LONGSTRN",
+        value: Some(Value::String(String::from("OGIP 1.0"))),
+        comment: Some(String::from(
+            "The HEASARC Long String Convention may be used.",
+        )),
+    }];
+    cards.extend(LONGSTRN_COMMENTS.iter().map(|text| Card {
+        keyword: *b"COMMENT ",
+        value: None,
+        comment: Some(String::from(*text)),
+    }));
+    cards
+}
+
+/// Whether `cards` has a string value [`serialize_header`] continues over
+/// `CONTINUE` cards (one longer than 68 characters once its quotes are
+/// doubled, or a `HIERARCH` value too long for its card) or a `CONTINUE`
+/// card, and no `LONGSTRN` card announcing the convention.
+pub fn needs_longstrn(cards: &[Card]) -> bool {
+    let continued = |card: &Card| match &card.value {
+        Some(Value::String(s)) => escaped_len(s) > MAX_CARD_STRING,
+        _ => card.keyword == KW_CONTINUE || hierarch_long_string(card).is_some(),
+    };
+    cards.iter().any(continued) && !cards.iter().any(|c| c.keyword_str() == "LONGSTRN")
+}
+
 /// The cards for `HIERARCH name = value` (ESO's convention for keyword names
 /// longer than 8 characters or containing spaces), laid out as cfitsio
 /// writes them, ready to add to a header.
