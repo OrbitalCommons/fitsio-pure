@@ -19,6 +19,8 @@ use crate::header::{serialize_header, Card};
 use crate::primary::build_primary_header;
 use crate::value::Value;
 
+pub use crate::physical::{read_physical, read_physical_into, Blank, Physical, Region};
+
 /// Image pixel data extracted from a FITS HDU, typed by BITPIX.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImageData {
@@ -270,6 +272,86 @@ pub fn extract_bscale_bzero(cards: &[Card]) -> (f64, f64) {
 /// if the keyword is not present.
 pub fn extract_blank(cards: &[Card]) -> Option<i64> {
     find_integer_keyword(cards, "BLANK")
+}
+
+/// The type of an image's physical values once `BSCALE`/`BZERO` are applied,
+/// as cfitsio's `fits_get_img_equivtype` reports it: a BITPIX, or one of
+/// cfitsio's codes for the types without one: 10 (`i8`), 20 (`u16`) and 40
+/// (`u32`).
+///
+/// A `BITPIX = 16` frame with `BZERO = 32768` is 20, not 16. Integer scaling
+/// gives the narrowest type holding the physical range; non-integer scaling
+/// gives -32 (8- and 16-bit storage) or -64. Works for plain and
+/// tile-compressed images.
+pub fn equivalent_bitpix(hdu: &Hdu) -> Result<i64> {
+    let (bscale, bzero) = extract_bscale_bzero(&hdu.cards);
+    equivalent_code(hdu_bitpix(hdu)?, bscale, bzero)
+}
+
+/// [`equivalent_bitpix`] of an image of `bitpix` scaled by `bscale` and
+/// `bzero`.
+pub(crate) fn equivalent_code(bitpix: i64, bscale: f64, bzero: f64) -> Result<i64> {
+    bytes_per_pixel(bitpix)?;
+    if bscale == 1.0 && bzero == 0.0 {
+        return Ok(bitpix);
+    }
+    let (lo, hi) = match bitpix {
+        8 => (0.0, 255.0),
+        16 => (-32_768.0, 32_767.0),
+        32 => (-2_147_483_648.0, 2_147_483_647.0),
+        _ => return Ok(bitpix),
+    };
+    let (min, max) = if bscale >= 0.0 {
+        (bzero + bscale * lo, bzero + bscale * hi)
+    } else {
+        (bzero + bscale * hi, bzero + bscale * lo)
+    };
+    // cfitsio's integer test: casts to `long`, truncating.
+    let int_zero = if bzero < 2_147_483_648.0 {
+        bzero as i64 as f64
+    } else {
+        0.0
+    };
+    let integer_scaling =
+        bzero == 2_147_483_648.0 || (int_zero == bzero && bscale as i64 as f64 == bscale);
+    Ok(if !integer_scaling {
+        if bitpix == 32 {
+            -64
+        } else {
+            -32
+        }
+    } else if min == -128.0 && max == 127.0 {
+        10
+    } else if min >= -32_768.0 && max <= 32_767.0 {
+        16
+    } else if min >= 0.0 && max <= 65_535.0 {
+        20
+    } else if min >= -2_147_483_648.0 && max <= 2_147_483_647.0 {
+        32
+    } else if min >= 0.0 && max < 4_294_967_296.0 {
+        40
+    } else {
+        -64
+    })
+}
+
+/// The smallest and largest physical values an image can hold: its stored
+/// type's range (for floats, the largest finite magnitude) through
+/// `BSCALE`/`BZERO`, lowest first. For normalising by "type max": a
+/// `BITPIX = 16`, `BZERO = 32768` frame gives `(0.0, 65535.0)`.
+pub fn physical_range(hdu: &Hdu) -> Result<(f64, f64)> {
+    let (lo, hi) = match hdu_bitpix(hdu)? {
+        8 => (0.0, 255.0),
+        16 => (i16::MIN as f64, i16::MAX as f64),
+        32 => (i32::MIN as f64, i32::MAX as f64),
+        64 => (i64::MIN as f64, i64::MAX as f64),
+        -32 => (f32::MIN as f64, f32::MAX as f64),
+        -64 => (f64::MIN, f64::MAX),
+        other => return Err(Error::InvalidBitpix(other)),
+    };
+    let (bscale, bzero) = extract_bscale_bzero(&hdu.cards);
+    let (a, b) = (bzero + bscale * lo, bzero + bscale * hi);
+    Ok(if a <= b { (a, b) } else { (b, a) })
 }
 
 /// Find an integer-valued keyword in the card list.

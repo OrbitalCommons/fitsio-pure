@@ -161,6 +161,14 @@ impl FitsData {
         })
     }
 
+    /// Finds the first HDU holding an image with pixels: a primary or `IMAGE`
+    /// extension with every `NAXISn` above zero, or a tile-compressed image.
+    /// An empty primary followed by image extensions gives the first
+    /// extension.
+    pub fn first_image(&self) -> Option<&Hdu> {
+        self.hdus.iter().find(|hdu| holds_image(hdu))
+    }
+
     /// Returns the number of HDUs.
     pub fn len(&self) -> usize {
         self.hdus.len()
@@ -174,6 +182,19 @@ impl FitsData {
     /// Iterates over all HDUs in order.
     pub fn iter(&self) -> impl Iterator<Item = &Hdu> {
         self.hdus.iter()
+    }
+}
+
+/// Whether `hdu` holds an image with pixels, as [`FitsData::first_image`]
+/// looks for.
+pub(crate) fn holds_image(hdu: &Hdu) -> bool {
+    match &hdu.info {
+        HduInfo::Primary { naxes, .. }
+        | HduInfo::Image { naxes, .. }
+        | HduInfo::CompressedImage { znaxes: naxes, .. } => {
+            !naxes.is_empty() && naxes.iter().all(|&n| n > 0)
+        }
+        _ => false,
     }
 }
 

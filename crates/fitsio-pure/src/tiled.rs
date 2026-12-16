@@ -5,12 +5,14 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::endian::{read_f64_be, read_i32_be, read_i64_be};
 use crate::error::{Error, Result};
 use crate::hdu::{Hdu, HduInfo};
 use crate::header::Card;
 use crate::image::ImageData;
+use crate::physical::for_each_run;
 use crate::value::Value;
 
 // ---------------------------------------------------------------------------
@@ -136,39 +138,6 @@ fn read_q_descriptor(data: &[u8]) -> (usize, usize) {
     let count = read_i64_be(data) as u64 as usize;
     let offset = read_i64_be(&data[8..]) as u64 as usize;
     (count, offset)
-}
-
-/// Extract a tile's bytes from the heap for a given row.
-///
-/// Returns `(data_slice, count)` where `count` is the number of tile bytes.
-/// For Rice decompression the slice extends beyond `count` so that the
-/// bit-stream reader can safely over-read by a few bytes, matching the
-/// cfitsio behaviour.
-fn extract_tile_bytes<'a>(
-    fits_data: &'a [u8],
-    data_start: usize,
-    naxis1: usize,
-    theap: usize,
-    row: usize,
-    column: &HeapColumn,
-) -> Result<(&'a [u8], usize)> {
-    let desc_pos = data_start + row * naxis1 + column.offset;
-    let desc_len = if column.wide { 16 } else { 8 };
-    if desc_pos + desc_len > fits_data.len() {
-        return Err(Error::UnexpectedEof);
-    }
-    let (count, heap_offset) = if column.wide {
-        read_q_descriptor(&fits_data[desc_pos..])
-    } else {
-        read_p_descriptor(&fits_data[desc_pos..])
-    };
-    let count = count * column.elem_size;
-    let tile_start = data_start + theap + heap_offset;
-    let tile_end = tile_start + count;
-    if tile_end > fits_data.len() {
-        return Err(Error::UnexpectedEof);
-    }
-    Ok((&fits_data[tile_start..], count))
 }
 
 // ---------------------------------------------------------------------------
@@ -490,29 +459,86 @@ impl ByteCodec {
     }
 }
 
-/// A pixel type decodable from big-endian bytes.
-trait BePixel: Copy {
-    fn from_be_slice(data: &[u8]) -> Vec<Self>;
+/// The pixel type of a compressed image's values, from `ZBITPIX`.
+#[derive(Clone, Copy)]
+enum Kind {
+    U8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
 }
 
-macro_rules! be_pixel {
-    ($($t:ty => $conv:expr),* $(,)?) => {
-        $(impl BePixel for $t {
-            fn from_be_slice(data: &[u8]) -> Vec<Self> {
-                $conv(data)
+impl Kind {
+    fn from_zbitpix(zbitpix: i64) -> Result<Self> {
+        Ok(match zbitpix {
+            8 => Kind::U8,
+            16 => Kind::I16,
+            32 => Kind::I32,
+            64 => Kind::I64,
+            -32 => Kind::F32,
+            -64 => Kind::F64,
+            other => return Err(Error::InvalidBitpix(other)),
+        })
+    }
+
+    /// Big-endian bytes as pixels of this kind.
+    fn decode_be(self, data: &[u8]) -> ImageData {
+        match self {
+            Kind::U8 => ImageData::U8(data.to_vec()),
+            Kind::I16 => ImageData::I16(bytes_to_i16(data)),
+            Kind::I32 => ImageData::I32(bytes_to_i32(data)),
+            Kind::I64 => ImageData::I64(bytes_to_i64(data)),
+            Kind::F32 => ImageData::F32(bytes_to_f32(data)),
+            Kind::F64 => ImageData::F64(bytes_to_f64(data)),
+        }
+    }
+
+    /// `n` zero pixels of this kind.
+    fn zeros(self, n: usize) -> ImageData {
+        match self {
+            Kind::U8 => ImageData::U8(alloc::vec![0; n]),
+            Kind::I16 => ImageData::I16(alloc::vec![0; n]),
+            Kind::I32 => ImageData::I32(alloc::vec![0; n]),
+            Kind::I64 => ImageData::I64(alloc::vec![0; n]),
+            Kind::F32 => ImageData::F32(alloc::vec![0.0; n]),
+            Kind::F64 => ImageData::F64(alloc::vec![0.0; n]),
+        }
+    }
+}
+
+/// Pads or cuts `values` to `n` pixels, padding with zeros.
+fn fit_len(values: &mut ImageData, n: usize) {
+    match values {
+        ImageData::U8(v) => v.resize(n, 0),
+        ImageData::I16(v) => v.resize(n, 0),
+        ImageData::I32(v) => v.resize(n, 0),
+        ImageData::I64(v) => v.resize(n, 0),
+        ImageData::F32(v) => v.resize(n, 0.0),
+        ImageData::F64(v) => v.resize(n, 0.0),
+    }
+}
+
+/// A pixel type of a decoded tile, taken out of its [`ImageData`].
+trait TileValue: Copy + Default + Send + Sync {
+    fn take(values: ImageData) -> Option<Vec<Self>>;
+}
+
+macro_rules! tile_value {
+    ($($t:ty => $variant:ident),* $(,)?) => {
+        $(impl TileValue for $t {
+            fn take(values: ImageData) -> Option<Vec<Self>> {
+                match values {
+                    ImageData::$variant(v) => Some(v),
+                    _ => None,
+                }
             }
         })*
     };
 }
 
-be_pixel!(
-    u8 => <[u8]>::to_vec,
-    i16 => bytes_to_i16,
-    i32 => bytes_to_i32,
-    i64 => bytes_to_i64,
-    f32 => bytes_to_f32,
-    f64 => bytes_to_f64,
-);
+tile_value!(u8 => U8, i16 => I16, i32 => I32, i64 => I64, f32 => F32, f64 => F64);
 
 // ---------------------------------------------------------------------------
 // Tile geometry
@@ -592,6 +618,74 @@ impl TileGrid {
     /// Number of pixels actually stored in tile `index`.
     fn tile_pixels(&self, index: usize) -> usize {
         self.extent(index).iter().product()
+    }
+
+    /// Image coordinates of the first pixel of tile `index`.
+    fn origin(&self, index: usize) -> Vec<usize> {
+        self.coord(index)
+            .iter()
+            .zip(&self.tile)
+            .map(|(&c, &t)| c * t)
+            .collect()
+    }
+
+    /// The tiles overlapping the box `bounds`, in table order.
+    fn overlapping(&self, bounds: &[Range<usize>]) -> Vec<usize> {
+        if bounds.iter().any(|r| r.is_empty()) {
+            return Vec::new();
+        }
+        let ranges: Vec<Range<usize>> = bounds
+            .iter()
+            .zip(&self.tile)
+            .map(|(r, &t)| r.start / t..(r.end - 1) / t + 1)
+            .collect();
+        let mut tiles = Vec::new();
+        let mut coord: Vec<usize> = ranges.iter().map(|r| r.start).collect();
+        loop {
+            let mut index = 0;
+            for ax in (0..coord.len()).rev() {
+                index = index * self.counts[ax] + coord[ax];
+            }
+            tiles.push(index);
+            let mut ax = 0;
+            loop {
+                if ax == coord.len() {
+                    return tiles;
+                }
+                coord[ax] += 1;
+                if coord[ax] < ranges[ax].end {
+                    break;
+                }
+                coord[ax] = ranges[ax].start;
+                ax += 1;
+            }
+        }
+    }
+
+    /// The box `bounds` split into slabs, each a contiguous stretch of the
+    /// box's flat pixels that its own tiles fill: one per tile coordinate
+    /// along the slowest axis the box is longer than one pixel on.
+    fn slabs(&self, bounds: &[Range<usize>]) -> Vec<Slab> {
+        if bounds.is_empty() || bounds.iter().any(|r| r.is_empty()) {
+            return Vec::new();
+        }
+        let axis = bounds.iter().rposition(|r| r.len() > 1).unwrap_or(0);
+        let inner: usize = bounds[..axis].iter().map(|r| r.len()).product();
+        let step = self.tile[axis];
+        let mut slabs = Vec::new();
+        let mut start = bounds[axis].start;
+        while start < bounds[axis].end {
+            let end = ((start / step + 1) * step).min(bounds[axis].end);
+            let mut slab = bounds.to_vec();
+            slab[axis] = start..end;
+            slabs.push(Slab {
+                len: inner * (end - start),
+                rows: self.overlapping(&slab),
+                bounds: slab,
+            });
+            start = end;
+        }
+        slabs
     }
 
     /// The output split into bands that tiles fill independently: one band
@@ -678,19 +772,124 @@ impl TileGrid {
 /// each compressed tile from the binary table heap, decompresses it, and
 /// reassembles the full image.
 pub fn read_tiled_image(fits_data: &[u8], hdu: &Hdu) -> Result<ImageData> {
-    let (
-        zbitpix,
-        znaxes,
-        zcmptype,
-        ztile,
-        blocksize,
-        rice_bytepix,
-        naxis1,
-        naxis2,
-        pcount,
-        tfields,
-    ) = match &hdu.info {
-        HduInfo::CompressedImage {
+    let HduInfo::CompressedImage {
+        zbitpix, znaxes, ..
+    } = &hdu.info
+    else {
+        return Err(Error::InvalidHeader("not a compressed image HDU"));
+    };
+    let kind = Kind::from_zbitpix(*zbitpix)?;
+    let total_pixels: usize = if znaxes.is_empty() {
+        0
+    } else {
+        znaxes.iter().product()
+    };
+    if total_pixels == 0 {
+        return Ok(kind.zeros(0));
+    }
+
+    let rows = in_data(fits_data, hdu.data_start, 0, Tiles::rows_len(hdu)?)?;
+    let tiles = Tiles::new(hdu, rows)?;
+    let bytes =
+        |_row: usize, offset: usize, len: usize| in_data(fits_data, hdu.data_start, offset, len);
+    Ok(match kind {
+        Kind::U8 => ImageData::U8(tiles.scatter(total_pixels, &bytes)?),
+        Kind::I16 => ImageData::I16(tiles.scatter(total_pixels, &bytes)?),
+        Kind::I32 => ImageData::I32(tiles.scatter(total_pixels, &bytes)?),
+        Kind::I64 => ImageData::I64(tiles.scatter(total_pixels, &bytes)?),
+        Kind::F32 => ImageData::F32(tiles.scatter(total_pixels, &bytes)?),
+        Kind::F64 => ImageData::F64(tiles.scatter(total_pixels, &bytes)?),
+    })
+}
+
+/// `len` bytes at `offset` into the data unit that starts at `start`.
+fn in_data(fits_data: &[u8], start: usize, offset: usize, len: usize) -> Result<&[u8]> {
+    let from = start.checked_add(offset).ok_or(Error::UnexpectedEof)?;
+    let to = from.checked_add(len).ok_or(Error::UnexpectedEof)?;
+    fits_data.get(from..to).ok_or(Error::UnexpectedEof)
+}
+
+/// The bytes of a tile: given its table row, and its offset and length in the
+/// data unit, the tile's bytes.
+pub(crate) type TileBytes<'b> = dyn Fn(usize, usize, usize) -> Result<&'b [u8]> + Sync + 'b;
+
+/// One slab of a region read: a contiguous stretch of the output (`len`
+/// pixels, the box `bounds`) that the tiles at table rows `rows` fill.
+pub(crate) struct Slab {
+    bounds: Vec<Range<usize>>,
+    pub(crate) len: usize,
+    pub(crate) rows: Vec<usize>,
+}
+
+/// How a tile's compressed bytes decode.
+enum Codec {
+    Bytes(ByteCodec),
+    Rice {
+        params: RiceParams,
+        blocksize: usize,
+    },
+    Hcompress {
+        smooth: bool,
+        /// Decode in 64-bit arithmetic.
+        wide: bool,
+        /// The range values are clipped to.
+        range: Option<(i32, i32)>,
+    },
+    Plio {
+        /// Subtracted from every decoded value.
+        offset: i32,
+    },
+}
+
+/// The column of the tile table a tile's bytes are in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TileColumn {
+    Compressed,
+    Uncompressed,
+    Gzip,
+}
+
+/// Where one tile's bytes lie in the data unit.
+#[derive(Clone, Copy)]
+pub(crate) struct TileSpan {
+    /// Offset from the start of the data unit.
+    pub(crate) offset: usize,
+    pub(crate) len: usize,
+    column: TileColumn,
+}
+
+/// The tiles of a tile-compressed image, each decodable on its own from its
+/// bytes, given the rows of the tile table.
+pub(crate) struct Tiles<'a> {
+    hdu: &'a Hdu,
+    /// The table's rows: the first `NAXIS1 * NAXIS2` bytes of the data unit.
+    rows: &'a [u8],
+    grid: TileGrid,
+    kind: Kind,
+    naxis1: usize,
+    naxis2: usize,
+    /// Where the heap starts in the data unit.
+    theap: usize,
+    columns: ColumnInfo,
+    codec: Codec,
+    quantized: bool,
+    dither: Dither,
+}
+
+impl<'a> Tiles<'a> {
+    /// The length of the tile table's rows, which [`Tiles::new`] needs.
+    pub(crate) fn rows_len(hdu: &Hdu) -> Result<usize> {
+        match &hdu.info {
+            HduInfo::CompressedImage { naxis1, naxis2, .. } => naxis1
+                .checked_mul(*naxis2)
+                .ok_or(Error::InvalidHeader("tile table too large")),
+            _ => Err(Error::InvalidHeader("not a compressed image HDU")),
+        }
+    }
+
+    /// The tiles of compressed image `hdu`, whose table rows are `rows`.
+    pub(crate) fn new(hdu: &'a Hdu, rows: &'a [u8]) -> Result<Self> {
+        let HduInfo::CompressedImage {
             zbitpix,
             znaxes,
             zcmptype,
@@ -699,287 +898,289 @@ pub fn read_tiled_image(fits_data: &[u8], hdu: &Hdu) -> Result<ImageData> {
             rice_bytepix,
             naxis1,
             naxis2,
-            pcount,
             tfields,
-        } => (
-            *zbitpix,
-            znaxes.as_slice(),
-            zcmptype.as_str(),
-            ztile.as_slice(),
-            *blocksize,
-            *rice_bytepix,
-            *naxis1,
-            *naxis2,
-            *pcount,
-            *tfields,
-        ),
-        _ => return Err(Error::InvalidHeader("not a compressed image HDU")),
-    };
-
-    let _ = pcount; // used implicitly via heap
-
-    let total_pixels: usize = if znaxes.is_empty() {
-        0
-    } else {
-        znaxes.iter().copied().product()
-    };
-
-    if total_pixels == 0 {
-        return match zbitpix {
-            8 => Ok(ImageData::U8(Vec::new())),
-            16 => Ok(ImageData::I16(Vec::new())),
-            32 => Ok(ImageData::I32(Vec::new())),
-            64 => Ok(ImageData::I64(Vec::new())),
-            -32 => Ok(ImageData::F32(Vec::new())),
-            -64 => Ok(ImageData::F64(Vec::new())),
-            other => Err(Error::InvalidBitpix(other)),
+            ..
+        } = &hdu.info
+        else {
+            return Err(Error::InvalidHeader("not a compressed image HDU"));
         };
-    }
-
-    let codec = match zcmptype {
-        "RICE_1" | "RICE_ONE" | "HCOMPRESS_1" | "PLIO_1" => None,
-        "GZIP_1" => Some(ByteCodec::Gzip),
-        "GZIP_2" => Some(ByteCodec::ShuffledGzip),
-        "NOCOMPRESS" => Some(ByteCodec::Raw),
-        _ => return Err(Error::UnsupportedCompression("unrecognized ZCMPTYPE")),
-    };
-
-    let col_info = parse_column_layout(&hdu.cards, tfields)?;
-    let grid = TileGrid::new(znaxes, ztile);
-
-    // A float image is quantized when it has ZSCALE and ZZERO, as per-tile
-    // columns or, when constant, header keywords, unless `ZQUANTIZ = 'NONE'`
-    // says the tiles hold the floats themselves.
-    let is_quantized = (zbitpix == -32 || zbitpix == -64)
-        && card_string_value(&hdu.cards, "ZQUANTIZ").as_deref() != Some("NONE")
-        && (col_info.zscale_offset.is_some() || card_float_value(&hdu.cards, "ZSCALE").is_some())
-        && (col_info.zzero_offset.is_some() || card_float_value(&hdu.cards, "ZZERO").is_some());
-
-    if let Some(codec) = codec {
-        decompress_byte_tiles(
-            fits_data,
-            hdu,
-            zbitpix,
-            total_pixels,
-            &grid,
-            naxis1,
-            naxis2,
-            codec,
-            &col_info,
-            is_quantized,
-        )
-    } else {
-        let args = IntTiles {
-            fits_data,
-            hdu,
-            zbitpix,
-            total_pixels,
-            grid: &grid,
-            naxis1,
-            naxis2,
-            col_info: &col_info,
-            is_quantized,
-        };
-        match zcmptype {
-            "HCOMPRESS_1" => {
+        let zbitpix = *zbitpix;
+        let kind = Kind::from_zbitpix(zbitpix)?;
+        let codec = match zcmptype.as_str() {
+            "RICE_1" | "RICE_ONE" => Codec::Rice {
+                params: RiceParams::for_bytepix(*rice_bytepix)?,
+                blocksize: *blocksize,
+            },
+            "HCOMPRESS_1" => Codec::Hcompress {
+                smooth: compression_parameter(&hdu.cards, "SMOOTH").unwrap_or(0) != 0,
                 // cfitsio decodes 8- and 16-bit images in 32-bit arithmetic
                 // and everything else in 64-bit.
-                let wide = !matches!(zbitpix, 8 | 16);
-                let smooth = compression_parameter(&hdu.cards, "SMOOTH").unwrap_or(0) != 0;
+                wide: !matches!(zbitpix, 8 | 16),
                 // Lossy HCOMPRESS can decode just outside an 8- or 16-bit
                 // range, near saturation. cfitsio clips those values to the
                 // range rather than failing, so they must not wrap. RICE
                 // relies on the wrap, so this stays here.
-                let range = match zbitpix {
+                range: match zbitpix {
                     8 => Some((0, u8::MAX as i32)),
                     16 => Some((i16::MIN as i32, i16::MAX as i32)),
                     _ => None,
-                };
-                args.decode(|tile, pixels| {
-                    let mut values = crate::hdecompress::decompress(tile, pixels, smooth, wide)?;
-                    if let Some((lo, hi)) = range {
-                        values.iter_mut().for_each(|v| *v = (*v).clamp(lo, hi));
-                    }
-                    Ok(values)
-                })
-            }
-            "PLIO_1" => {
-                // cfitsio offsets unsigned 16-bit pixels by 32768 before PLIO
-                // compression, because PLIO cannot encode negative values.
-                let offset =
-                    if zbitpix == 16 && card_float_value(&hdu.cards, "BZERO") == Some(32768.0) {
-                        32768
-                    } else {
-                        0
-                    };
-
-                args.decode(|tile, pixels| {
-                    let mut values = plio_decompress(tile, pixels)?;
-                    values.iter_mut().for_each(|value| *value -= offset);
-                    Ok(values)
-                })
-            }
-            _ => {
-                let params = RiceParams::for_bytepix(rice_bytepix)?;
-                args.decode(|tile, pixels| rice_decompress(tile, pixels, blocksize, &params))
-            }
+                },
+            },
+            // cfitsio offsets unsigned 16-bit pixels by 32768 before PLIO
+            // compression, because PLIO cannot encode negative values.
+            "PLIO_1" => Codec::Plio {
+                offset: if zbitpix == 16 && card_float_value(&hdu.cards, "BZERO") == Some(32768.0) {
+                    32768
+                } else {
+                    0
+                },
+            },
+            "GZIP_1" => Codec::Bytes(ByteCodec::Gzip),
+            "GZIP_2" => Codec::Bytes(ByteCodec::ShuffledGzip),
+            "NOCOMPRESS" => Codec::Bytes(ByteCodec::Raw),
+            _ => return Err(Error::UnsupportedCompression("unrecognized ZCMPTYPE")),
+        };
+        let columns = parse_column_layout(&hdu.cards, *tfields)?;
+        // A float image is quantized when it has ZSCALE and ZZERO, as
+        // per-tile columns or, when constant, header keywords, unless
+        // `ZQUANTIZ = 'NONE'` says the tiles hold the floats themselves.
+        let quantized = (zbitpix == -32 || zbitpix == -64)
+            && card_string_value(&hdu.cards, "ZQUANTIZ").as_deref() != Some("NONE")
+            && (columns.zscale_offset.is_some()
+                || card_float_value(&hdu.cards, "ZSCALE").is_some())
+            && (columns.zzero_offset.is_some() || card_float_value(&hdu.cards, "ZZERO").is_some());
+        if !quantized && zbitpix < 0 && !matches!(codec, Codec::Bytes(_)) {
+            return Err(Error::DecompressionError(
+                "floating-point tiles coded as integers need ZSCALE/ZZERO",
+            ));
         }
+        if rows.len() < Self::rows_len(hdu)? {
+            return Err(Error::UnexpectedEof);
+        }
+        // The heap starts `THEAP` bytes into the data unit: right after the
+        // rows unless a gap precedes it.
+        let theap = match card_float_value(&hdu.cards, "THEAP") {
+            Some(theap) if theap >= 0.0 => theap as usize,
+            _ => naxis1 * naxis2,
+        };
+        Ok(Tiles {
+            hdu,
+            rows,
+            grid: TileGrid::new(znaxes, ztile),
+            kind,
+            naxis1: *naxis1,
+            naxis2: *naxis2,
+            theap,
+            columns,
+            codec,
+            quantized,
+            dither: Dither::from_cards(&hdu.cards),
+        })
     }
-}
 
-/// Decode every tile and scatter it into a flat image buffer.
-///
-/// `decode` turns one tile's compressed bytes into that tile's pixel values,
-/// in tile-local raster order; `TileGrid::blit` places them at the tile's
-/// rectangle in the image. Reassembly is a scatter rather than an append
-/// because a tile is a rectangle: appending is only correct in the special
-/// case `ZTILE1 == ZNAXIS1`, where a tile happens to span whole image rows.
-///
-/// A tile with an empty `COMPRESSED_DATA` entry is one cfitsio could not
-/// compress (e.g. a constant float tile); its unquantized pixels are read
-/// from the fallback column instead of passing through `decode`.
-#[allow(clippy::too_many_arguments)]
-fn scatter_tiles<T, F>(
-    fits_data: &[u8],
-    hdu: &Hdu,
-    total_pixels: usize,
-    grid: &TileGrid,
-    naxis1: usize,
-    naxis2: usize,
-    col_info: &ColumnInfo,
-    fill: T,
-    decode: F,
-) -> Result<Vec<T>>
-where
-    T: BePixel + Send + Sync,
-    F: Fn(usize, &[u8], usize, usize) -> Result<Vec<T>> + Sync + Send,
-{
-    // The heap starts `THEAP` bytes into the data unit: right after the rows
-    // unless a gap precedes it.
-    let theap = match card_float_value(&hdu.cards, "THEAP") {
-        Some(theap) if theap >= 0.0 => theap as usize,
-        _ => naxis1 * naxis2,
-    };
-    let tile = |row: usize, column: &HeapColumn| {
-        extract_tile_bytes(fits_data, hdu.data_start, naxis1, theap, row, column)
-    };
-    let decode_row = |row: usize| -> Result<Vec<T>> {
-        let (tile_data, tile_count) = tile(row, &col_info.compressed_data)?;
-        if tile_count > 0 {
-            decode(row, tile_data, tile_count, grid.tile_pixels(row))
-        } else if let Some(column) = &col_info.uncompressed_data {
-            let (data, count) = tile(row, column)?;
-            Ok(T::from_be_slice(&data[..count]))
-        } else if let Some(column) = &col_info.gzip_data {
-            let (data, count) = tile(row, column)?;
-            Ok(T::from_be_slice(&gzip_decompress(&data[..count])?))
+    /// Where the bytes of the tile at table row `row` are. A tile with an
+    /// empty `COMPRESSED_DATA` entry is one cfitsio could not compress (e.g. a
+    /// constant float tile), stored unquantized in a fallback column. `None`
+    /// for a tile past the table's last row, which reads as zeros.
+    pub(crate) fn span(&self, row: usize) -> Result<Option<TileSpan>> {
+        if row >= self.naxis2 {
+            return Ok(None);
+        }
+        let at = |column: &HeapColumn, which: TileColumn| -> Result<TileSpan> {
+            let pos = row * self.naxis1 + column.offset;
+            let desc = self
+                .rows
+                .get(pos..pos + if column.wide { 16 } else { 8 })
+                .ok_or(Error::UnexpectedEof)?;
+            let (count, heap_offset) = if column.wide {
+                read_q_descriptor(desc)
+            } else {
+                read_p_descriptor(desc)
+            };
+            Ok(TileSpan {
+                offset: self
+                    .theap
+                    .checked_add(heap_offset)
+                    .ok_or(Error::UnexpectedEof)?,
+                len: count
+                    .checked_mul(column.elem_size)
+                    .ok_or(Error::UnexpectedEof)?,
+                column: which,
+            })
+        };
+        let span = at(&self.columns.compressed_data, TileColumn::Compressed)?;
+        if span.len > 0 {
+            Ok(Some(span))
+        } else if let Some(column) = &self.columns.uncompressed_data {
+            at(column, TileColumn::Uncompressed).map(Some)
+        } else if let Some(column) = &self.columns.gzip_data {
+            at(column, TileColumn::Gzip).map(Some)
         } else {
             Err(Error::DecompressionError("empty tile"))
         }
-    };
-    let rows = grid.len().min(naxis2);
-    let mut output = alloc::vec![fill; total_pixels];
-    // Each band of the output is filled by its own run of tiles, so bands
-    // decode independently (in parallel with the `parallel` feature).
-    let (band_len, tiles_per_band) = grid.bands();
-    crate::par::try_chunks_mut(&mut output, band_len, |start, band| {
-        let first = start / band_len * tiles_per_band;
-        for row in first..(first + tiles_per_band).min(rows) {
-            grid.blit(row, &decode_row(row)?, band, start);
-        }
-        Ok::<(), Error>(())
-    })?;
-    Ok(output)
-}
+    }
 
-/// A tile-compressed image whose tiles decode to integers: Rice, HCOMPRESS
-/// and PLIO. Quantized float images dequantize those integers.
-struct IntTiles<'a> {
-    fits_data: &'a [u8],
-    hdu: &'a Hdu,
-    zbitpix: i64,
-    total_pixels: usize,
-    grid: &'a TileGrid,
-    naxis1: usize,
-    naxis2: usize,
-    col_info: &'a ColumnInfo,
-    is_quantized: bool,
-}
+    /// Decodes the tile at table row `row` into its pixels, in tile-local
+    /// raster order.
+    fn decode(&self, row: usize, bytes: &TileBytes<'_>) -> Result<ImageData> {
+        let pixels = self.grid.tile_pixels(row);
+        let Some(span) = self.span(row)? else {
+            return Ok(self.kind.zeros(pixels));
+        };
+        let data = bytes(row, span.offset, span.len)?;
+        let mut values = match span.column {
+            TileColumn::Uncompressed => self.kind.decode_be(data),
+            TileColumn::Gzip => self.kind.decode_be(&gzip_decompress(data)?),
+            TileColumn::Compressed => self.decode_compressed(row, data, pixels)?,
+        };
+        fit_len(&mut values, pixels);
+        Ok(values)
+    }
 
-impl IntTiles<'_> {
-    /// Decode every tile with `decode(tile bytes, pixels in tile)` and build
-    /// the image.
-    fn decode<D>(&self, decode: D) -> Result<ImageData>
-    where
-        D: Fn(&[u8], usize) -> Result<Vec<i32>> + Sync + Send,
-    {
-        let IntTiles {
-            fits_data,
-            hdu,
-            zbitpix,
-            total_pixels,
-            grid,
-            naxis1,
-            naxis2,
-            col_info,
-            is_quantized,
-        } = *self;
-        // Per-tile quantization, read from the tile's own binary-table row.
-        let quant = |row: usize| TileQuant::read(fits_data, hdu, naxis1, row, col_info);
-        let dither = Dither::from_cards(&hdu.cards);
-
-        macro_rules! scatter {
-            ($fill:expr, $conv:expr) => {
-                scatter_tiles(
-                    fits_data,
-                    hdu,
-                    total_pixels,
-                    grid,
-                    naxis1,
-                    naxis2,
-                    col_info,
-                    $fill,
-                    |row, tile_data, tile_count, pixels_in_tile| {
-                        let vals = decode(&tile_data[..tile_count], pixels_in_tile)?;
-                        Ok($conv(row, vals))
-                    },
-                )?
-            };
-        }
-
-        if is_quantized && zbitpix == -32 {
-            Ok(ImageData::F32(scatter!(0.0f32, |row, vals: Vec<i32>| {
-                dither
-                    .dequantize(row, &vals, &quant(row))
-                    .iter()
-                    .map(|&v| v as f32)
-                    .collect::<Vec<f32>>()
-            })))
-        } else if is_quantized && zbitpix == -64 {
-            Ok(ImageData::F64(scatter!(0.0f64, |row, vals: Vec<i32>| {
-                dither.dequantize(row, &vals, &quant(row))
-            })))
-        } else {
-            match zbitpix {
-                8 => Ok(ImageData::U8(scatter!(0u8, |_row, vals: Vec<i32>| vals
-                    .iter()
-                    .map(|&v| v as u8)
-                    .collect::<Vec<u8>>()))),
-                16 => Ok(ImageData::I16(scatter!(0i16, |_row, vals: Vec<i32>| vals
-                    .iter()
-                    .map(|&v| v as i16)
-                    .collect::<Vec<i16>>()))),
-                32 => Ok(ImageData::I32(scatter!(0i32, |_row, vals: Vec<i32>| vals))),
-                64 => Ok(ImageData::I64(scatter!(0i64, |_row, vals: Vec<i32>| vals
-                    .iter()
-                    .map(|&v| v as i64)
-                    .collect::<Vec<i64>>()))),
-                -32 | -64 => Err(Error::DecompressionError(
-                    "floating-point tiles coded as integers need ZSCALE/ZZERO",
-                )),
-                other => Err(Error::InvalidBitpix(other)),
+    fn decode_compressed(&self, row: usize, data: &[u8], pixels: usize) -> Result<ImageData> {
+        let ints = match &self.codec {
+            Codec::Bytes(codec) => {
+                let raw = codec.decode(data, pixels)?;
+                if self.quantized {
+                    return Ok(self.dequantize(row, &quantized_ints(&raw, pixels)?));
+                }
+                // cfitsio may encode 8- and 16-bit GZIP tiles as i32; detect
+                // by decompressed length and narrow, otherwise take the bytes
+                // as they are.
+                let wide = raw.len() == pixels * 4;
+                return Ok(match self.kind {
+                    Kind::U8 if wide => {
+                        ImageData::U8(bytes_to_i32(&raw).iter().map(|&v| v as u8).collect())
+                    }
+                    Kind::I16 if wide => {
+                        ImageData::I16(bytes_to_i32(&raw).iter().map(|&v| v as i16).collect())
+                    }
+                    kind => kind.decode_be(&raw),
+                });
             }
+            Codec::Rice { params, blocksize } => rice_decompress(data, pixels, *blocksize, params)?,
+            Codec::Hcompress {
+                smooth,
+                wide,
+                range,
+            } => {
+                let mut values = crate::hdecompress::decompress(data, pixels, *smooth, *wide)?;
+                if let Some((lo, hi)) = *range {
+                    values.iter_mut().for_each(|v| *v = (*v).clamp(lo, hi));
+                }
+                values
+            }
+            Codec::Plio { offset } => {
+                let mut values = plio_decompress(data, pixels)?;
+                values.iter_mut().for_each(|value| *value -= offset);
+                values
+            }
+        };
+        if self.quantized {
+            return Ok(self.dequantize(row, &ints));
         }
+        Ok(match self.kind {
+            Kind::U8 => ImageData::U8(ints.iter().map(|&v| v as u8).collect()),
+            Kind::I16 => ImageData::I16(ints.iter().map(|&v| v as i16).collect()),
+            Kind::I64 => ImageData::I64(ints.iter().map(|&v| v as i64).collect()),
+            // Unquantized float tiles were rejected in `new`.
+            _ => ImageData::I32(ints),
+        })
+    }
+
+    /// Restores the floats of a quantized tile.
+    fn dequantize(&self, row: usize, ints: &[i32]) -> ImageData {
+        let quant = TileQuant::read(
+            &self.hdu.cards,
+            &self.rows[row * self.naxis1..],
+            &self.columns,
+        );
+        let values = self.dither.dequantize(row, ints, &quant);
+        match self.kind {
+            Kind::F32 => ImageData::F32(values.iter().map(|&v| v as f32).collect()),
+            _ => ImageData::F64(values),
+        }
+    }
+
+    /// Decodes every tile and scatters it into a flat image of
+    /// `total_pixels`.
+    ///
+    /// Reassembly is a scatter rather than an append because a tile is a
+    /// rectangle: appending is only correct in the special case
+    /// `ZTILE1 == ZNAXIS1`, where a tile happens to span whole image rows.
+    fn scatter<T: TileValue>(&self, total_pixels: usize, bytes: &TileBytes<'_>) -> Result<Vec<T>> {
+        let rows = self.grid.len().min(self.naxis2);
+        let mut output = alloc::vec![T::default(); total_pixels];
+        // Each band of the output is filled by its own run of tiles, so bands
+        // decode independently (in parallel with the `parallel` feature).
+        let (band_len, tiles_per_band) = self.grid.bands();
+        crate::par::try_chunks_mut(&mut output, band_len, |start, band| {
+            let first = start / band_len * tiles_per_band;
+            for row in first..(first + tiles_per_band).min(rows) {
+                let values = T::take(self.decode(row, bytes)?)
+                    .ok_or(Error::DecompressionError("tile decoded to the wrong type"))?;
+                self.grid.blit(row, &values, band, start);
+            }
+            Ok::<(), Error>(())
+        })?;
+        Ok(output)
+    }
+
+    /// The box `bounds` of the image as slabs, in output order, for
+    /// [`Tiles::fill_slabs`].
+    pub(crate) fn slabs(&self, bounds: &[Range<usize>]) -> Vec<Slab> {
+        self.grid.slabs(bounds)
+    }
+
+    /// Fills `out`, the concatenated pixels of `slabs`, decoding each slab's
+    /// tiles with `bytes` and writing their pixels with `put(tile, at, dst)`,
+    /// which converts the `dst.len()` pixels of `tile` from index `at`.
+    /// Slabs fill in parallel with the `parallel` feature.
+    pub(crate) fn fill_slabs<T: Send>(
+        &self,
+        slabs: &[Slab],
+        out: &mut [T],
+        bytes: &TileBytes<'_>,
+        put: &(dyn Fn(&ImageData, usize, &mut [T]) + Sync),
+    ) -> Result<()> {
+        let mut jobs = Vec::with_capacity(slabs.len());
+        let mut rest = out;
+        for slab in slabs {
+            let (dst, tail) = core::mem::take(&mut rest).split_at_mut(slab.len);
+            jobs.push((slab, dst));
+            rest = tail;
+        }
+        crate::par::try_for_each(jobs, |(slab, dst)| {
+            let starts: Vec<usize> = slab.bounds.iter().map(|r| r.start).collect();
+            let lens: Vec<usize> = slab.bounds.iter().map(|r| r.len()).collect();
+            for &row in &slab.rows {
+                let values = self.decode(row, bytes)?;
+                let origin = self.grid.origin(row);
+                let extent = self.grid.extent(row);
+                let rect: Vec<Range<usize>> = slab
+                    .bounds
+                    .iter()
+                    .zip(origin.iter().zip(&extent))
+                    .map(|(r, (&o, &e))| r.start.max(o)..r.end.min(o + e))
+                    .collect();
+                for_each_run(&rect, &origin, &extent, &starts, &lens, |src, at, len| {
+                    put(&values, src, &mut dst[at..at + len]);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    }
+
+    /// [`Tiles::fill_slabs`] over all of the box `bounds`.
+    pub(crate) fn fill<T: Send>(
+        &self,
+        bounds: &[Range<usize>],
+        out: &mut [T],
+        bytes: &TileBytes<'_>,
+        put: &(dyn Fn(&ImageData, usize, &mut [T]) + Sync),
+    ) -> Result<()> {
+        self.fill_slabs(&self.slabs(bounds), out, bytes, put)
     }
 }
 
@@ -1249,110 +1450,6 @@ fn plio_decompress(data: &[u8], npix: usize) -> Result<Vec<i32>> {
     Ok(px)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn decompress_byte_tiles(
-    fits_data: &[u8],
-    hdu: &Hdu,
-    zbitpix: i64,
-    total_pixels: usize,
-    grid: &TileGrid,
-    naxis1: usize,
-    naxis2: usize,
-    codec: ByteCodec,
-    col_info: &ColumnInfo,
-    is_quantized: bool,
-) -> Result<ImageData> {
-    let quant = |row: usize| TileQuant::read(fits_data, hdu, naxis1, row, col_info);
-    let dither = Dither::from_cards(&hdu.cards);
-
-    // `$conv` returns the tile's pixels, or with `fallible` a `Result` of them.
-    macro_rules! scatter {
-        (fallible $fill:expr, $conv:expr) => {
-            scatter_tiles(
-                fits_data,
-                hdu,
-                total_pixels,
-                grid,
-                naxis1,
-                naxis2,
-                col_info,
-                $fill,
-                |row, tile_data, tile_count, pixels_in_tile| {
-                    let raw = codec.decode(&tile_data[..tile_count], pixels_in_tile)?;
-                    $conv(row, raw, pixels_in_tile)
-                },
-            )?
-        };
-        ($fill:expr, $conv:expr) => {
-            scatter!(fallible $fill, |row, raw, n| Ok($conv(row, raw, n)))
-        };
-    }
-
-    if is_quantized && zbitpix == -32 {
-        Ok(ImageData::F32(scatter!(
-            fallible 0.0f32,
-            |row, raw: Vec<u8>, n: usize| -> Result<Vec<f32>> {
-                Ok(dither
-                    .dequantize(row, &quantized_ints(&raw, n)?, &quant(row))
-                    .iter()
-                    .map(|&v| v as f32)
-                    .collect())
-            }
-        )))
-    } else if is_quantized && zbitpix == -64 {
-        Ok(ImageData::F64(scatter!(
-            fallible 0.0f64,
-            |row, raw: Vec<u8>, n: usize| -> Result<Vec<f64>> {
-                Ok(dither.dequantize(row, &quantized_ints(&raw, n)?, &quant(row)))
-            }
-        )))
-    } else {
-        match zbitpix {
-            // cfitsio may encode 8- and 16-bit GZIP tiles as i32; detect by
-            // decompressed length and narrow, otherwise take the bytes as-is.
-            8 => Ok(ImageData::U8(scatter!(
-                0u8,
-                |_row, raw: Vec<u8>, n: usize| if raw.len() == n * 4 {
-                    bytes_to_i32(&raw)
-                        .iter()
-                        .map(|&v| v as u8)
-                        .collect::<Vec<u8>>()
-                } else {
-                    raw
-                }
-            ))),
-            16 => Ok(ImageData::I16(scatter!(
-                0i16,
-                |_row, raw: Vec<u8>, n: usize| if raw.len() == n * 4 {
-                    bytes_to_i32(&raw)
-                        .iter()
-                        .map(|&v| v as i16)
-                        .collect::<Vec<i16>>()
-                } else {
-                    bytes_to_i16(&raw)
-                }
-            ))),
-            32 => Ok(ImageData::I32(scatter!(
-                0i32,
-                |_row, raw: Vec<u8>, _n: usize| bytes_to_i32(&raw)
-            ))),
-            64 => Ok(ImageData::I64(scatter!(
-                0i64,
-                |_row, raw: Vec<u8>, _n: usize| bytes_to_i64(&raw)
-            ))),
-            -32 => Ok(ImageData::F32(scatter!(
-                0.0f32,
-                |_row, raw: Vec<u8>, _n: usize| bytes_to_f32(&raw)
-            ))),
-            -64 => Ok(ImageData::F64(scatter!(
-                0.0f64,
-                |_row, raw: Vec<u8>, _n: usize| bytes_to_f64(&raw)
-            ))),
-            other => Err(Error::InvalidBitpix(other)),
-        }
-    }
-}
-
 /// The quantized integers of a gzip or uncompressed float tile of `pixels`
 /// pixels: 32-bit as cfitsio writes them, or 16-bit as some writers do.
 fn quantized_ints(raw: &[u8], pixels: usize) -> Result<Vec<i32>> {
@@ -1475,23 +1572,23 @@ struct TileQuant {
 }
 
 impl TileQuant {
-    fn read(fits_data: &[u8], hdu: &Hdu, naxis1: usize, row: usize, col_info: &ColumnInfo) -> Self {
-        let row_start = hdu.data_start + row * naxis1;
-        let header_blank = hdu.cards.iter().find_map(|c| match c.value {
+    /// The quantization of the tile whose table row starts `row`.
+    fn read(cards: &[Card], row: &[u8], col_info: &ColumnInfo) -> Self {
+        let header_blank = cards.iter().find_map(|c| match c.value {
             Some(Value::Integer(n)) if c.keyword_str() == "ZBLANK" => Some(n as i32),
             _ => None,
         });
         // A column per tile, else a header keyword for every tile.
         let value = |column: Option<usize>, keyword: &str| match column {
-            Some(offset) => read_f64_be(&fits_data[row_start + offset..]),
-            None => card_float_value(&hdu.cards, keyword).unwrap_or(0.0),
+            Some(offset) => read_f64_be(&row[offset..]),
+            None => card_float_value(cards, keyword).unwrap_or(0.0),
         };
         TileQuant {
             scale: value(col_info.zscale_offset, "ZSCALE"),
             zero: value(col_info.zzero_offset, "ZZERO"),
             blank: col_info
                 .zblank_offset
-                .map(|off| read_i32_be(&fits_data[row_start + off..]))
+                .map(|off| read_i32_be(&row[off..]))
                 .or(header_blank),
         }
     }

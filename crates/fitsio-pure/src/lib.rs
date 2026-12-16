@@ -45,6 +45,7 @@ pub mod image_writer;
 /// atomic file replacement under `std`.
 pub mod io;
 mod par;
+mod physical;
 /// Primary HDU header parsing and construction.
 pub mod primary;
 /// Streaming HDU-at-a-time reading over `std::io::Read`.

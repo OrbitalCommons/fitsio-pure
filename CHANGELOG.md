@@ -1,5 +1,58 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Physical reads: scaled `f32` or `f64` values of a whole image or a region, straight from memory, a file or a stream.**
+  - `image::read_physical::<T>(fits_data, hdu, region, blank)` and `read_physical_into`;
+  - `FitsReader::read_physical::<T>(region, blank)` and `read_physical_into`, over any `Read`.
+
+  `T` is `f32` or `f64` (`image::Physical`).
+
+  - **`Region`:** `Whole`, `Plane(n)`, `Rows { plane, rows }` or `Box(ranges)`, axes fastest first. `Region::bounds` and `Region::shape` give the region in a given image.
+  - **`Blank` policy for undefined pixels:**
+    - `Nan` (the default): `BLANK` and NaN pixels read as NaN;
+    - `Keep`: `BLANK` is ignored, as with cfitsio's `fits_read_img` and a null value of 0, and as `compat` reads;
+    - `NanIfScaled`: `Nan` for a scaled image, `Keep` for an unscaled one, as astropy reads.
+
+  **Values.**
+  - **Matching the existing reads:** with `Region::Whole` and `Blank::Nan`, the values are `read_image_physical_f32`'s (`f32`) and `read_image_physical`'s (`f64`), bit for bit. A region equals the same slice of those. This is checked over every image in fits-test-cases and over every codec and BITPIX.
+  - **Matching cfitsio:** `fits_read_subset` (`ffgsv`) gives the same values with a NaN null value (`Nan`) and with none (`Keep`, bit for bit).
+  - **-0.0 and NaN payloads are kept or canonicalised, by policy.** `Blank::Nan` keeps the existing physical reads' behaviour: every pixel goes through `BZERO + BSCALE * pixel`, so an unscaled float image's `-0.0` reads as `+0.0` and every NaN as the canonical NaN. `Blank::Keep` copies an unscaled float image bit for bit, as cfitsio and `compat` do.
+  - **Known differences from cfitsio:**
+    - Lossy `HCOMPRESS_1` 8- and 16-bit values are clipped to the stored type's range, as cfitsio's integer reads (and fitsio-pure's existing reads) do; cfitsio's float reads leave them unclipped.
+    - A quantized float image's null pixels read as NaN even under `Keep`; cfitsio without null checking dequantizes the `ZBLANK` marker.
+    - An `f64` read of a quantized `BITPIX = -32` image gives the image's `f32` values widened, where cfitsio's double read skips the `f32` rounding.
+
+  **Memory and I/O.**
+  - A tile-compressed image decodes only the tiles the region overlaps, each straight into the output: no copy of the whole image, raw or compressed.
+  - A stream reads only what the region needs:
+    - the runs of a plain image's pixels, about 1 MiB at a time;
+    - a tile-compressed image's table rows, then its tiles about 1 MiB at a time.
+
+    Seekable readers seek past the rest. A heap stored out of table order is read whole instead.
+  - **Measured** on a 24 MP (6000 × 4000) `BITPIX = 16`, `BZERO = 32768` frame, warm cache, default features (best of 5, peak RSS):
+
+    | File | Read | Time | Peak RSS |
+    |---|---|---|---|
+    | Plain, 48 MB | `fs::read` + `read_image_physical_f32` | 148 ms | 139 MB |
+    | | `compat` `read_image` | 259 ms | 94 MB |
+    | | stream `read_physical` | 121 ms | 95 MB |
+    | | stream, a 1000 × 1000 box | 6 ms (2.0 MB read) | 5.5 MB |
+    | `RICE_1` sky frame, 18 MB | `fs::read` + `read_image_physical_f32` | 319 ms | 157 MB |
+    | | `compat` `read_image` | 490 ms | 157 MB |
+    | | stream `read_physical` | 287 ms (28 reads) | 96 MB |
+    | | stream, a 1000 × 1000 box | 55 ms (4.6 MB read) | 7 MB |
+
+- **`FitsData::first_image()` and `FitsReader::next_image_hdu()`** find the first HDU holding an image with pixels, skipping an empty primary.
+- **`image::equivalent_bitpix(hdu)`**: cfitsio's `fits_get_img_equivtype`, with 10, 20 and 40 for `i8`, `u16` and `u32`. `compat::ImageType::equivalent` now uses it.
+- **`image::physical_range(hdu)`**: the stored type's range through `BSCALE`/`BZERO`, for normalising by type maximum.
+
+### Changed
+
+- Tile-compressed images are decoded one tile at a time. `read_tiled_image` builds on the same per-tile decoder as the physical reads; its output is unchanged.
+
 ## 0.30.1
 
 A patch release with two performance fixes, plus three small helpers refimage was writing itself:
