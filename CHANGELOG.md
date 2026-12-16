@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.31.0
+
+A minor release with physical (scaled `f32`/`f64`) reads of a whole image or a region, from memory or any `Read`. Tile-compressed images are decoded one tile at a time. A tile-compressed header that lies about the image size is now an error on every read path.
+
+- **cargo-semver-checks against 0.30.1** (`--all-features`, minor release): 202 checks, all pass. The new items are additions.
+- **Checks against this release:**
+  - FastFitsCutter, soar-video, Transit-Detector, serialimage, refimage and AstroBurst pass against it unchanged.
+  - rustafits builds, and its tests pass but for its existing timing test, which fails the same way against 0.30.1.
 
 ### Added
 
