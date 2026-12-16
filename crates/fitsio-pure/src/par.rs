@@ -2,6 +2,8 @@
 //! sequentially without it. The work done per chunk is the same either way,
 //! so results are identical.
 
+use alloc::vec::Vec;
+
 /// Pixels per chunk for whole-image conversions: large enough that a chunk
 /// outweighs the cost of handing it to a thread.
 pub(crate) const PIXEL_CHUNK: usize = 1 << 16;
@@ -64,4 +66,24 @@ where
             *o = f(i);
         }
     });
+}
+
+/// Call `f` on every item, in parallel with the `parallel` feature; the
+/// first error (in item order without the feature, any one with it) is
+/// returned.
+pub(crate) fn try_for_each<I, E, F>(items: Vec<I>, f: F) -> Result<(), E>
+where
+    I: Send,
+    E: Send,
+    F: Fn(I) -> Result<(), E> + Sync + Send,
+{
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        items.into_par_iter().try_for_each(f)
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        items.into_iter().try_for_each(f)
+    }
 }

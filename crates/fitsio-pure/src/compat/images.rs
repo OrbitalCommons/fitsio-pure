@@ -88,47 +88,15 @@ impl ImageType {
     /// `Short`. Integer scaling picks the narrowest type holding the physical
     /// range; non-integer scaling gives `Float` (8/16-bit storage) or `Double`.
     pub fn equivalent(bitpix: i64, bscale: f64, bzero: f64) -> Result<Self> {
-        let stored = Self::from_bitpix(bitpix)?;
-        if bscale == 1.0 && bzero == 0.0 {
-            return Ok(stored);
-        }
-        let (lo, hi) = match stored {
-            ImageType::UnsignedByte => (0.0, 255.0),
-            ImageType::Short => (-32_768.0, 32_767.0),
-            ImageType::Long => (-2_147_483_648.0, 2_147_483_647.0),
-            _ => return Ok(stored),
-        };
-        let (min, max) = if bscale >= 0.0 {
-            (bzero + bscale * lo, bzero + bscale * hi)
-        } else {
-            (bzero + bscale * hi, bzero + bscale * lo)
-        };
-        let int_zero = if bzero < 2_147_483_648.0 {
-            bzero.trunc()
-        } else {
-            0.0
-        };
-        let integer_scaling =
-            bzero == 2_147_483_648.0 || (int_zero == bzero && bscale.trunc() == bscale);
-
-        Ok(if !integer_scaling {
-            match stored {
-                ImageType::UnsignedByte | ImageType::Short => ImageType::Float,
-                _ => ImageType::Double,
-            }
-        } else if min == -128.0 && max == 127.0 {
-            ImageType::Byte
-        } else if min >= -32_768.0 && max <= 32_767.0 {
-            ImageType::Short
-        } else if min >= 0.0 && max <= 65_535.0 {
-            ImageType::UnsignedShort
-        } else if min >= -2_147_483_648.0 && max <= 2_147_483_647.0 {
-            ImageType::Long
-        } else if min >= 0.0 && max < 4_294_967_296.0 {
-            ImageType::UnsignedLong
-        } else {
-            ImageType::Double
-        })
+        Self::from_bitpix(bitpix)?;
+        Ok(
+            match crate::image::equivalent_code(bitpix, bscale, bzero)? {
+                10 => ImageType::Byte,
+                20 => ImageType::UnsignedShort,
+                40 => ImageType::UnsignedLong,
+                code => Self::from_bitpix(code)?,
+            },
+        )
     }
 }
 

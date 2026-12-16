@@ -13,20 +13,30 @@
 //! yielded are the ones `parse_fits` returns for the same bytes, with offsets
 //! counted from where the reader started.
 //!
-//! Tile-compressed images are decoded by reading their compressed data unit
-//! (table and heap) into memory and decompressing it, so their peak memory is
-//! the compressed size plus the output, not a fixed chunk.
+//! [`FitsReader::read_physical`](crate::stream::FitsReader::read_physical)
+//! reads scaled values, of the whole image or a region, with peak memory the
+//! output plus about 1 MiB, tile-compressed or not. The raw-pixel reads
+//! ([`read_image`](crate::stream::FitsReader::read_image) and the `_into`
+//! forms) decode a tile-compressed image by reading its compressed data unit
+//! (table and heap) into memory, so their peak memory is the compressed size
+//! plus the output.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
+use std::vec;
 use std::vec::Vec;
 
 use crate::block::{padded_byte_len, BLOCK_SIZE};
 use crate::error::{Error, Result};
-use crate::hdu::{compute_data_byte_len, is_primary_hdu, parse_hdu_info, Hdu, HduInfo};
+use crate::hdu::{
+    compute_data_byte_len, holds_image, is_primary_hdu, parse_hdu_info, Hdu, HduInfo,
+};
 use crate::header::{header_byte_len, parse_header_blocks, Card};
-use crate::image::{bytes_per_pixel, ImageData};
+use crate::image::{bytes_per_pixel, image_dimensions, Blank, ImageData, Physical, Region};
+use crate::physical::{box_len, for_each_run, plain_layout, Scaling};
+use crate::tiled::{checked_pixels, try_zeroed, Tiles};
 
 /// Bytes of the data unit read and converted at a time.
 const CHUNK_SIZE: usize = 1 << 20;
@@ -253,6 +263,71 @@ impl<R: Read> FitsReader<R> {
         self.read_image_into(buf)
     }
 
+    /// Reads the physical values of `region` of the current image:
+    /// `BZERO + BSCALE * pixel`, with undefined pixels as `blank` says.
+    ///
+    /// The values are those of [`read_physical`](crate::image::read_physical)
+    /// for the same bytes. Only what the region needs is read: the runs of
+    /// pixels it holds of a plain image, and the table rows and overlapping
+    /// tiles of a tile-compressed one, each converted or decoded straight into
+    /// the output. Seekable readers seek past the rest; others read and
+    /// discard it. Peak memory is the output plus a chunk of about 1 MiB (and
+    /// a tile-compressed image's table rows and the tiles being decoded). A
+    /// tile-compressed image whose tiles are not stored in table order is read
+    /// whole instead, as [`read_image`](Self::read_image) does.
+    ///
+    /// Errors if the HDU is not an image, the region doesn't fit it, or its
+    /// data has already been read or skipped. Afterwards the rest of the data
+    /// unit is unread, and [`next_hdu`](Self::next_hdu) moves past it.
+    pub fn read_physical<T: Physical>(&mut self, region: &Region, blank: Blank) -> Result<Vec<T>> {
+        let hdu = self.current_hdu()?;
+        let n = box_len(&region.bounds(&image_dimensions(hdu)?)?);
+        if let HduInfo::CompressedImage { .. } = hdu.info {
+            checked_pixels(hdu)?;
+        }
+        let mut out = try_zeroed(n)?;
+        self.read_physical_into(region, blank, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`read_physical`](Self::read_physical) into `out`, which must hold
+    /// exactly the region's pixel count, else [`Error::InvalidValue`].
+    pub fn read_physical_into<T: Physical>(
+        &mut self,
+        region: &Region,
+        blank: Blank,
+        out: &mut [T],
+    ) -> Result<()> {
+        let layout = self.image_layout()?;
+        let hdu = self.current_hdu()?.clone();
+        let bounds = region.bounds(&image_dimensions(&hdu)?)?;
+        if out.len() != box_len(&bounds) {
+            return Err(Error::InvalidValue);
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        let scaling = Scaling::new(&hdu.cards, blank);
+        match layout {
+            Layout::Plain { .. } => self.physical_plain(&hdu, &bounds, &scaling, out),
+            Layout::Compressed => self.physical_tiles(&hdu, &bounds, &scaling, out),
+        }
+    }
+
+    /// Reads headers until one whose HDU holds an image with pixels: a primary
+    /// or `IMAGE` extension with every `NAXISn` above zero, or a
+    /// tile-compressed image. Returns `Ok(None)` at the end of the file.
+    pub fn next_image_hdu(&mut self) -> Result<Option<&Hdu>> {
+        loop {
+            match self.next_hdu()? {
+                None => return Ok(None),
+                Some(hdu) if holds_image(hdu) => break,
+                Some(_) => {}
+            }
+        }
+        Ok(self.current.as_ref())
+    }
+
     /// Returns the underlying reader, positioned wherever reading stopped.
     pub fn into_inner(self) -> R {
         self.inner
@@ -317,14 +392,22 @@ impl<R: Read> FitsReader<R> {
     /// Reads the whole tile-compressed data unit and decompresses it.
     fn read_compressed(&mut self) -> Result<ImageData> {
         let mut hdu = self.current_hdu()?.clone();
-        let mut raw = Vec::new();
+        let raw = self.read_rest(Vec::new())?;
+        hdu.data_start = 0;
+        crate::tiled::read_tiled_image(&raw, &hdu)
+    }
+
+    /// Appends the rest of the current data unit to `raw`, with as much of
+    /// its padding as the input has.
+    fn read_rest(&mut self, mut raw: Vec<u8>) -> Result<Vec<u8>> {
+        let left = to_usize(self.data_left)?;
         let initial = if self.len.is_some() {
-            hdu.data_len
+            left
         } else {
-            hdu.data_len.min(CHUNK_SIZE)
+            left.min(CHUNK_SIZE)
         };
         raw.try_reserve_exact(initial).map_err(alloc_error)?;
-        self.stream_data(hdu.data_len, |chunk| {
+        self.stream_data(left, |chunk| {
             raw.try_reserve(chunk.len()).map_err(alloc_error)?;
             raw.extend_from_slice(chunk);
             Ok(())
@@ -340,8 +423,182 @@ impl<R: Read> FitsReader<R> {
         let read = self.read_full(&mut raw[start..])?;
         raw.truncate(start + read);
         self.pad_left -= read as u64;
-        hdu.data_start = 0;
-        crate::tiled::read_tiled_image(&raw, &hdu)
+        Ok(raw)
+    }
+
+    /// Fills `out` with the box `bounds` of the current plain image, reading
+    /// only the runs of pixels the box holds.
+    fn physical_plain<T: Physical>(
+        &mut self,
+        hdu: &Hdu,
+        bounds: &[Range<usize>],
+        scaling: &Scaling,
+        out: &mut [T],
+    ) -> Result<()> {
+        let (bitpix, naxes) = plain_layout(hdu)?;
+        let bpp = bytes_per_pixel(bitpix)?;
+        let origin = vec![0; naxes.len()];
+        let starts: Vec<usize> = bounds.iter().map(|r| r.start).collect();
+        let lens: Vec<usize> = bounds.iter().map(|r| r.len()).collect();
+        for_each_run(bounds, &origin, &naxes, &starts, &lens, |src, dst, len| {
+            self.seek_data(src * bpp)?;
+            let mut filled = dst;
+            self.stream_data(len * bpp, |chunk| {
+                let n = chunk.len() / bpp;
+                scaling.convert_be(bitpix, chunk, &mut out[filled..filled + n])?;
+                filled += n;
+                Ok(())
+            })
+        })
+    }
+
+    /// Fills `out` with the box `bounds` of the current tile-compressed
+    /// image. Only the table rows and the tiles overlapping the box are
+    /// read, about [`CHUNK_SIZE`] bytes of tiles at a time, each batch decoded
+    /// straight into `out`.
+    fn physical_tiles<T: Physical>(
+        &mut self,
+        hdu: &Hdu,
+        bounds: &[Range<usize>],
+        scaling: &Scaling,
+        out: &mut [T],
+    ) -> Result<()> {
+        let mut rows = Vec::new();
+        let rows_len = Tiles::rows_len(hdu)?;
+        rows.try_reserve_exact(rows_len).map_err(alloc_error)?;
+        rows.resize(rows_len, 0u8);
+        self.read_data(&mut rows)?;
+        let tiles = Tiles::new(hdu, &rows)?;
+        let slabs = tiles.slabs(bounds);
+        // The tiles each slab needs, in slab order: the order they are read.
+        let mut spans = Vec::new();
+        for (i, slab) in slabs.iter().enumerate() {
+            for &row in &slab.rows {
+                spans.push((i, row, tiles.span(row)?));
+            }
+        }
+        let forward = spans.first().is_none_or(|&(_, _, s)| s.offset >= rows_len)
+            && spans
+                .windows(2)
+                .all(|w| w[0].2.offset + w[0].2.len <= w[1].2.offset);
+        if !forward {
+            // A heap whose tiles are out of order or shared can't be read
+            // front to back: read the rest of the data unit and decode from
+            // memory.
+            drop(tiles);
+            let raw = self.read_rest(rows)?;
+            let mut hdu = hdu.clone();
+            hdu.data_start = 0;
+            return crate::physical::fill(&raw, &hdu, bounds, scaling, out);
+        }
+
+        let put = |values: &ImageData, at: usize, dst: &mut [T]| scaling.convert(values, at, dst);
+        let mut buf: Vec<u8> = Vec::new();
+        let (mut slab, mut next, mut out_at) = (0, 0, 0);
+        while slab < slabs.len() {
+            // A batch of whole slabs whose tiles hold about CHUNK_SIZE bytes.
+            let (first_slab, first_span) = (slab, next);
+            let mut bytes = 0;
+            while slab < slabs.len() && (slab == first_slab || bytes < CHUNK_SIZE) {
+                while next < spans.len() && spans[next].0 == slab {
+                    bytes += spans[next].2.len;
+                    next += 1;
+                }
+                slab += 1;
+            }
+            let batch_spans = &spans[first_span..next];
+            buf.clear();
+            let mut index = Vec::with_capacity(batch_spans.len());
+            if let (Some(first), Some(last)) = (batch_spans.first(), batch_spans.last()) {
+                let (start, end) = (first.2.offset, last.2.offset + last.2.len);
+                if end - start <= 2 * bytes {
+                    // Gaps are small: read the batch's whole range at once.
+                    buf.try_reserve(end - start).map_err(alloc_error)?;
+                    buf.resize(end - start, 0);
+                    self.seek_data(start)?;
+                    self.read_data(&mut buf)?;
+                    index.extend(
+                        batch_spans
+                            .iter()
+                            .map(|&(_, row, s)| (row, s.offset - start)),
+                    );
+                } else {
+                    buf.try_reserve(bytes).map_err(alloc_error)?;
+                    for &(_, row, span) in batch_spans {
+                        self.seek_data(span.offset)?;
+                        let at = buf.len();
+                        buf.resize(at + span.len, 0);
+                        self.read_data(&mut buf[at..])?;
+                        index.push((row, at));
+                    }
+                }
+            }
+            index.sort_unstable();
+            let buf = &buf;
+            let index = &index;
+            let lookup = move |row: usize, _offset: usize, len: usize| -> Result<&[u8]> {
+                let i = index
+                    .binary_search_by_key(&row, |&(r, _)| r)
+                    .map_err(|_| Error::DecompressionError("tile not read"))?;
+                Ok(&buf[index[i].1..index[i].1 + len])
+            };
+            let batch = &slabs[first_slab..slab];
+            let len: usize = batch.iter().map(|s| s.len).sum();
+            tiles.fill_slabs(batch, &mut out[out_at..out_at + len], &lookup, &put)?;
+            out_at += len;
+        }
+        Ok(())
+    }
+
+    /// Moves forward to byte `offset` of the current data unit, or past its
+    /// end into the padding.
+    fn seek_data(&mut self, offset: usize) -> Result<()> {
+        let data_len = self.current_hdu()?.data_len as u64;
+        let pad_len = (padded_byte_len(data_len as usize) as u64) - data_len;
+        let at = (data_len - self.data_left) + (pad_len - self.pad_left);
+        let gap = (offset as u64)
+            .checked_sub(at)
+            .ok_or(Error::InvalidHeader("data read out of order"))?;
+        let in_data = gap.min(self.data_left);
+        let moved = self.discard(in_data)?;
+        self.data_left -= moved;
+        if moved < in_data {
+            return Err(Error::UnexpectedEof);
+        }
+        let in_pad = gap - in_data;
+        if in_pad > 0 {
+            if in_pad > self.pad_left {
+                return Err(Error::UnexpectedEof);
+            }
+            let moved = self.discard(in_pad)?;
+            self.pad_left -= moved;
+            if moved < in_pad {
+                return Err(Error::UnexpectedEof);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fills `buf` from the current data unit, running on into its padding.
+    fn read_data(&mut self, buf: &mut [u8]) -> Result<()> {
+        let in_data = buf.len().min(to_usize(self.data_left)?);
+        let n = self.read_full(&mut buf[..in_data])?;
+        self.data_left -= n as u64;
+        if n < in_data {
+            return Err(Error::UnexpectedEof);
+        }
+        let rest = &mut buf[in_data..];
+        if !rest.is_empty() {
+            if rest.len() as u64 > self.pad_left {
+                return Err(Error::UnexpectedEof);
+            }
+            let n = self.read_full(rest)?;
+            self.pad_left -= n as u64;
+            if n < rest.len() {
+                return Err(Error::UnexpectedEof);
+            }
+        }
+        Ok(())
     }
 
     /// Reads `npixels` big-endian values of `T` from the data unit.

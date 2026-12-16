@@ -16,7 +16,10 @@ fn fits_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
-            fits_files(&path, out);
+            // Headers made to be rejected, which cfitsio rejects too.
+            if path.file_name().is_some_and(|n| n != "malformed") {
+                fits_files(&path, out);
+            }
         } else if matches!(
             path.extension().and_then(|e| e.to_str()),
             Some("fits" | "fit" | "fz")

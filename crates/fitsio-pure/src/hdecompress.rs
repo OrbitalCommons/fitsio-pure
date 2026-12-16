@@ -39,7 +39,7 @@ fn corrupt(what: &'static str) -> Error {
 }
 
 /// The integer arithmetic of cfitsio's `int` or `LONGLONG` code, wrapping.
-trait HInt: Copy + Ord + Default {
+trait HInt: Copy + Ord + Default + bytemuck::Zeroable {
     const BITS: u32;
     fn from_i64(v: i64) -> Self;
     fn to_i32(self) -> i32;
@@ -216,7 +216,7 @@ fn run<T: HInt>(input: &[u8], pixels: usize, smooth: bool) -> Result<Vec<i32>> {
         return Err(corrupt("HCOMPRESS tile has too many bit planes"));
     }
 
-    let mut a = vec![T::default(); pixels];
+    let mut a: Vec<T> = crate::tiled::try_zeroed(pixels)?;
     dodecode(&mut r, &mut a, nx, ny, nbitplanes)?;
     a[0] = int(sumall);
     if r.overrun {
