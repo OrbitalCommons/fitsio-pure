@@ -11,7 +11,7 @@ use fitsio_pure::compress::{compress_image_hdu, CompressPixel, TileCompression};
 use fitsio_pure::hdu::{parse_fits, Hdu, HduInfo};
 use fitsio_pure::header::{serialize_header, Card};
 use fitsio_pure::image::{
-    equivalent_bitpix, image_dimensions, physical_range, read_image_physical,
+    equivalent_bitpix, image_dimensions, physical_range, read_image_data, read_image_physical,
     read_image_physical_f32, read_physical, read_physical_into, Blank, Region,
 };
 use fitsio_pure::primary::build_primary_header;
@@ -621,4 +621,98 @@ fn bad_regions_and_buffers_are_errors() {
     assert!(reader
         .read_physical::<f32>(&Region::Plane(1), Blank::Nan)
         .is_err());
+}
+
+/// Every way of reading HDU 1 of `file` as `region`, as `(path, sum)`: the
+/// physical reads in memory and streamed, and the whole-image reads.
+fn every_read(file: &[u8], region: &Region) -> Vec<(&'static str, Result<f64, Error>)> {
+    let sum32 = |v: Vec<f32>| v.iter().map(|&x| x as f64).sum::<f64>();
+    let sum64 = |v: Vec<f64>| v.iter().sum::<f64>();
+    let parsed = parse_fits(file).unwrap();
+    let hdu = &parsed.hdus[1];
+    let stream = || {
+        let mut reader = FitsReader::from_slice(file);
+        reader.next_hdu().unwrap();
+        reader.next_hdu().unwrap();
+        reader
+    };
+    let read_only = || {
+        let mut reader = FitsReader::new(ReadOnly(file));
+        reader.next_hdu().unwrap();
+        reader.next_hdu().unwrap();
+        reader
+    };
+    let mut reads = vec![
+        (
+            "memory f32",
+            read_physical(file, hdu, region, Blank::Nan).map(sum32),
+        ),
+        (
+            "memory f64",
+            read_physical(file, hdu, region, Blank::Keep).map(sum64),
+        ),
+        (
+            "stream f32",
+            stream().read_physical(region, Blank::Nan).map(sum32),
+        ),
+        (
+            "read-only stream f64",
+            read_only().read_physical(region, Blank::Nan).map(sum64),
+        ),
+    ];
+    if let Region::Box(ranges) = region {
+        let n = ranges.iter().map(|r| r.len()).product();
+        let mut out = vec![0f32; n];
+        reads.push((
+            "memory into",
+            read_physical_into(file, hdu, region, Blank::Nan, &mut out).map(|()| sum32(out)),
+        ));
+    } else {
+        reads.push((
+            "read_image_physical_f32",
+            read_image_physical_f32(file, hdu).map(sum32),
+        ));
+        reads.push((
+            "read_image_physical",
+            read_image_physical(file, hdu).map(sum64),
+        ));
+        reads.push(("read_image_data", read_image_data(file, hdu).map(|_| 0.0)));
+        reads.push(("stream read_image", stream().read_image().map(|_| 0.0)));
+    }
+    reads
+}
+
+#[test]
+fn lying_headers_are_errors_on_every_path() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fits-test-cases/malformed");
+    if !dir.is_dir() {
+        eprintln!("Skipping: fits-test-cases not checked out");
+        return;
+    }
+    let corner = Region::Box(vec![0..10, 0..10]);
+    for control in ["lying_ctrl_rows.fits", "lying_ctrl_one_tile.fits"] {
+        let file = std::fs::read(dir.join(control)).unwrap();
+        for (region, want) in [(&Region::Whole, 737_667.0), (&corner, 16_832.0)] {
+            for (path, got) in every_read(&file, region) {
+                if path.starts_with("read_image_data") || path == "stream read_image" {
+                    assert!(got.is_ok(), "{control} {path}: {got:?}");
+                } else {
+                    assert_eq!(got.unwrap(), want, "{control} {region:?} {path}");
+                }
+            }
+        }
+    }
+    for lying in [
+        "lying_A_znaxis_1e6.fits",
+        "lying_B_znaxis2_1e6.fits",
+        "lying_C_one_tile_1e6.fits",
+        "lying_C2_one_tile_4e4.fits",
+    ] {
+        let file = std::fs::read(dir.join(lying)).unwrap();
+        for region in [&Region::Whole, &corner] {
+            for (path, got) in every_read(&file, region) {
+                assert!(got.is_err(), "{lying} {region:?} {path}: Ok({got:?})");
+            }
+        }
+    }
 }

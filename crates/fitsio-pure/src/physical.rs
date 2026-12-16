@@ -22,7 +22,7 @@ impl Physical for f32 {}
 impl Physical for f64 {}
 
 mod sealed {
-    pub trait Value: Copy + Default + Send + Sync + 'static {
+    pub trait Value: Copy + Default + Send + Sync + bytemuck::Zeroable + 'static {
         const NAN: Self;
         fn from_f64(v: f64) -> Self;
         fn from_f32(v: f32) -> Self;
@@ -184,9 +184,36 @@ pub fn read_physical<T: Physical>(
     region: &Region,
     blank: Blank,
 ) -> Result<Vec<T>> {
-    let mut out = vec![T::default(); box_len(&region.bounds(&image_dimensions(hdu)?)?)];
+    let bounds = region.bounds(&image_dimensions(hdu)?)?;
+    check_header(fits_data, hdu)?;
+    let mut out = crate::tiled::try_zeroed(box_len(&bounds))?;
     read_physical_into(fits_data, hdu, region, blank, &mut out)?;
     Ok(out)
+}
+
+/// Checks image `hdu`'s header against `fits_data` before anything is
+/// allocated from it: a plain image's pixels must all be there, and a
+/// tile-compressed image's geometry must match its table, whose rows must be
+/// there.
+pub(crate) fn check_header(fits_data: &[u8], hdu: &Hdu) -> Result<()> {
+    if let HduInfo::CompressedImage { .. } = hdu.info {
+        crate::tiled::checked_pixels(hdu)?;
+        data_slice(fits_data, hdu.data_start, 0, Tiles::rows_len(hdu)?)?;
+    } else {
+        plain_data(fits_data, hdu)?;
+    }
+    Ok(())
+}
+
+/// The pixel bytes of plain image `hdu`, with its BITPIX and dimensions.
+fn plain_data<'a>(fits_data: &'a [u8], hdu: &Hdu) -> Result<(i64, Vec<usize>, &'a [u8])> {
+    let (bitpix, naxes) = plain_layout(hdu)?;
+    let len = naxes
+        .iter()
+        .try_fold(bytes_per_pixel(bitpix)?, |acc, &n| acc.checked_mul(n))
+        .ok_or(Error::InvalidHeader("image size overflows"))?;
+    let data = data_slice(fits_data, hdu.data_start, 0, len)?;
+    Ok((bitpix, naxes, data))
 }
 
 /// [`read_physical`] into `out`, which must hold exactly the region's pixel
@@ -205,6 +232,7 @@ pub fn read_physical_into<T: Physical>(
     if out.is_empty() {
         return Ok(());
     }
+    check_header(fits_data, hdu)?;
     fill(
         fits_data,
         hdu,
@@ -232,14 +260,8 @@ pub(crate) fn fill<T: Physical>(
             scaling.convert(values, at, dst)
         });
     }
-    let (bitpix, naxes) = plain_layout(hdu)?;
+    let (bitpix, naxes, data) = plain_data(fits_data, hdu)?;
     let bpp = bytes_per_pixel(bitpix)?;
-    let data = data_slice(
-        fits_data,
-        hdu.data_start,
-        0,
-        naxes.iter().product::<usize>() * bpp,
-    )?;
     let origin = vec![0; naxes.len()];
     let starts: Vec<usize> = bounds.iter().map(|r| r.start).collect();
     let lens: Vec<usize> = bounds.iter().map(|r| r.len()).collect();

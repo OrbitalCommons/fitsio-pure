@@ -51,7 +51,22 @@
 
 ### Changed
 
-- Tile-compressed images are decoded one tile at a time. `read_tiled_image` builds on the same per-tile decoder as the physical reads; its output is unchanged.
+- Tile-compressed images are decoded one tile at a time. `read_tiled_image` builds on the same per-tile decoder as the physical reads; its output is unchanged for valid files.
+
+### Fixed
+
+- **A tile-compressed image whose header lies about its size is an error on every read path, instead of an abort or wrong pixels.** An image's `ZNAXISn` can be edited without its tile table, or its table can be truncated. Before this release, depending on the path, a read could:
+  - abort on an allocation of up to terabytes;
+  - return hundreds of millions of fill pixels;
+  - return the wrong pixels for a small region.
+
+  The checks:
+  - `ZTILEn` must cut `ZNAXISn` into exactly as many tiles as the table has rows, and the `ZNAXISn` product must not overflow. This is checked before anything is allocated for the image.
+  - A Rice tile can't claim more pixels than its data can encode.
+  - A decoded tile must hold exactly its pixels. A short tile was zero-padded before.
+  - Output and tile buffers are allocated fallibly and zeroed by the allocator. A claimed size that can't be allocated is an error, and pages a failed decode never reaches are never touched.
+
+  These cover the physical reads, `read_image_data`, `read_image_physical`, `read_image_physical_f32` and the streaming reads. The four "lying header" fixtures in fits-test-cases `malformed/` are regression tests.
 
 ## 0.30.1
 

@@ -36,7 +36,7 @@ use crate::hdu::{
 use crate::header::{header_byte_len, parse_header_blocks, Card};
 use crate::image::{bytes_per_pixel, image_dimensions, Blank, ImageData, Physical, Region};
 use crate::physical::{box_len, for_each_run, plain_layout, Scaling};
-use crate::tiled::Tiles;
+use crate::tiled::{checked_pixels, try_zeroed, Tiles};
 
 /// Bytes of the data unit read and converted at a time.
 const CHUNK_SIZE: usize = 1 << 20;
@@ -280,10 +280,12 @@ impl<R: Read> FitsReader<R> {
     /// data has already been read or skipped. Afterwards the rest of the data
     /// unit is unread, and [`next_hdu`](Self::next_hdu) moves past it.
     pub fn read_physical<T: Physical>(&mut self, region: &Region, blank: Blank) -> Result<Vec<T>> {
-        let n = box_len(&region.bounds(&image_dimensions(self.current_hdu()?)?)?);
-        let mut out = Vec::new();
-        out.try_reserve_exact(n).map_err(alloc_error)?;
-        out.resize(n, T::default());
+        let hdu = self.current_hdu()?;
+        let n = box_len(&region.bounds(&image_dimensions(hdu)?)?);
+        if let HduInfo::CompressedImage { .. } = hdu.info {
+            checked_pixels(hdu)?;
+        }
+        let mut out = try_zeroed(n)?;
         self.read_physical_into(region, blank, &mut out)?;
         Ok(out)
     }
@@ -472,9 +474,7 @@ impl<R: Read> FitsReader<R> {
         let mut spans = Vec::new();
         for (i, slab) in slabs.iter().enumerate() {
             for &row in &slab.rows {
-                if let Some(span) = tiles.span(row)? {
-                    spans.push((i, row, span));
-                }
+                spans.push((i, row, tiles.span(row)?));
             }
         }
         let forward = spans.first().is_none_or(|&(_, _, s)| s.offset >= rows_len)

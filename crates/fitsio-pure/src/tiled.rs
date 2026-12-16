@@ -199,8 +199,20 @@ fn rice_decompress(
     if compressed.len() < params.bytes_per_val {
         return Err(Error::DecompressionError("Rice data too short"));
     }
+    // Every block of `blocksize` pixels spends at least `fsbits` (3 or
+    // more) bits on its code, so the data bounds the pixel count before the
+    // output is allocated.
+    let max_blocks = compressed.len().saturating_mul(8) / 3 + 1;
+    if num_pixels > max_blocks.saturating_mul(blocksize.max(1)) {
+        return Err(Error::DecompressionError(
+            "Rice tile claims more pixels than its data can hold",
+        ));
+    }
 
-    let mut output = Vec::with_capacity(num_pixels);
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(num_pixels)
+        .map_err(|_| Error::InvalidHeader("image too large to allocate"))?;
     let mut pos = 0usize;
 
     // Read first pixel uncompressed (big-endian).
@@ -494,34 +506,55 @@ impl Kind {
             Kind::F64 => ImageData::F64(bytes_to_f64(data)),
         }
     }
-
-    /// `n` zero pixels of this kind.
-    fn zeros(self, n: usize) -> ImageData {
-        match self {
-            Kind::U8 => ImageData::U8(alloc::vec![0; n]),
-            Kind::I16 => ImageData::I16(alloc::vec![0; n]),
-            Kind::I32 => ImageData::I32(alloc::vec![0; n]),
-            Kind::I64 => ImageData::I64(alloc::vec![0; n]),
-            Kind::F32 => ImageData::F32(alloc::vec![0.0; n]),
-            Kind::F64 => ImageData::F64(alloc::vec![0.0; n]),
-        }
-    }
 }
 
-/// Pads or cuts `values` to `n` pixels, padding with zeros.
-fn fit_len(values: &mut ImageData, n: usize) {
-    match values {
-        ImageData::U8(v) => v.resize(n, 0),
-        ImageData::I16(v) => v.resize(n, 0),
-        ImageData::I32(v) => v.resize(n, 0),
-        ImageData::I64(v) => v.resize(n, 0),
-        ImageData::F32(v) => v.resize(n, 0.0),
-        ImageData::F64(v) => v.resize(n, 0.0),
+/// `n` zeros, or an error rather than an abort when a header claims more
+/// pixels than can be allocated. The memory comes zeroed from the allocator,
+/// so pages a failed decode never reaches are never touched.
+pub(crate) fn try_zeroed<T: bytemuck::Zeroable>(n: usize) -> Result<Vec<T>> {
+    bytemuck::allocation::try_zeroed_vec(n)
+        .map_err(|_| Error::InvalidHeader("image too large to allocate"))
+}
+
+/// The pixel count of compressed image `hdu`, after checking its geometry
+/// against its tile table: `ZTILEn` must cut `ZNAXISn` into exactly as many
+/// tiles as the table has rows. A header whose `ZNAXISn` was edited without
+/// the table (or whose table was truncated) fails here, before anything is
+/// allocated for it, rather than decoding into a mostly-fill image.
+pub(crate) fn checked_pixels(hdu: &Hdu) -> Result<usize> {
+    let HduInfo::CompressedImage {
+        znaxes,
+        ztile,
+        naxis2,
+        ..
+    } = &hdu.info
+    else {
+        return Err(Error::InvalidHeader("not a compressed image HDU"));
+    };
+    if znaxes.is_empty() {
+        return Ok(0);
     }
+    let pixels = znaxes
+        .iter()
+        .try_fold(1usize, |acc, &n| acc.checked_mul(n))
+        .ok_or(Error::InvalidHeader("ZNAXISn product overflows"))?;
+    if pixels == 0 {
+        return Ok(0);
+    }
+    let tiles = TileGrid::new(znaxes, ztile)
+        .counts
+        .iter()
+        .try_fold(1usize, |acc, &c| acc.checked_mul(c));
+    if tiles != Some(*naxis2) {
+        return Err(Error::InvalidHeader(
+            "tile count from ZNAXISn/ZTILEn does not match NAXIS2",
+        ));
+    }
+    Ok(pixels)
 }
 
 /// A pixel type of a decoded tile, taken out of its [`ImageData`].
-trait TileValue: Copy + Default + Send + Sync {
+trait TileValue: Copy + Default + Send + Sync + bytemuck::Zeroable {
     fn take(values: ImageData) -> Option<Vec<Self>>;
 }
 
@@ -772,20 +805,13 @@ impl TileGrid {
 /// each compressed tile from the binary table heap, decompresses it, and
 /// reassembles the full image.
 pub fn read_tiled_image(fits_data: &[u8], hdu: &Hdu) -> Result<ImageData> {
-    let HduInfo::CompressedImage {
-        zbitpix, znaxes, ..
-    } = &hdu.info
-    else {
+    let HduInfo::CompressedImage { zbitpix, .. } = &hdu.info else {
         return Err(Error::InvalidHeader("not a compressed image HDU"));
     };
     let kind = Kind::from_zbitpix(*zbitpix)?;
-    let total_pixels: usize = if znaxes.is_empty() {
-        0
-    } else {
-        znaxes.iter().product()
-    };
+    let total_pixels = checked_pixels(hdu)?;
     if total_pixels == 0 {
-        return Ok(kind.zeros(0));
+        return Ok(kind.decode_be(&[]));
     }
 
     let rows = in_data(fits_data, hdu.data_start, 0, Tiles::rows_len(hdu)?)?;
@@ -906,6 +932,7 @@ impl<'a> Tiles<'a> {
         };
         let zbitpix = *zbitpix;
         let kind = Kind::from_zbitpix(zbitpix)?;
+        checked_pixels(hdu)?;
         let codec = match zcmptype.as_str() {
             "RICE_1" | "RICE_ONE" => Codec::Rice {
                 params: RiceParams::for_bytepix(*rice_bytepix)?,
@@ -980,11 +1007,10 @@ impl<'a> Tiles<'a> {
 
     /// Where the bytes of the tile at table row `row` are. A tile with an
     /// empty `COMPRESSED_DATA` entry is one cfitsio could not compress (e.g. a
-    /// constant float tile), stored unquantized in a fallback column. `None`
-    /// for a tile past the table's last row, which reads as zeros.
-    pub(crate) fn span(&self, row: usize) -> Result<Option<TileSpan>> {
+    /// constant float tile), stored unquantized in a fallback column.
+    pub(crate) fn span(&self, row: usize) -> Result<TileSpan> {
         if row >= self.naxis2 {
-            return Ok(None);
+            return Err(Error::InvalidHeader("tile past the end of the table"));
         }
         let at = |column: &HeapColumn, which: TileColumn| -> Result<TileSpan> {
             let pos = row * self.naxis1 + column.offset;
@@ -1010,11 +1036,11 @@ impl<'a> Tiles<'a> {
         };
         let span = at(&self.columns.compressed_data, TileColumn::Compressed)?;
         if span.len > 0 {
-            Ok(Some(span))
+            Ok(span)
         } else if let Some(column) = &self.columns.uncompressed_data {
-            at(column, TileColumn::Uncompressed).map(Some)
+            at(column, TileColumn::Uncompressed)
         } else if let Some(column) = &self.columns.gzip_data {
-            at(column, TileColumn::Gzip).map(Some)
+            at(column, TileColumn::Gzip)
         } else {
             Err(Error::DecompressionError("empty tile"))
         }
@@ -1024,16 +1050,19 @@ impl<'a> Tiles<'a> {
     /// raster order.
     fn decode(&self, row: usize, bytes: &TileBytes<'_>) -> Result<ImageData> {
         let pixels = self.grid.tile_pixels(row);
-        let Some(span) = self.span(row)? else {
-            return Ok(self.kind.zeros(pixels));
-        };
+        let span = self.span(row)?;
         let data = bytes(row, span.offset, span.len)?;
-        let mut values = match span.column {
+        let values = match span.column {
             TileColumn::Uncompressed => self.kind.decode_be(data),
             TileColumn::Gzip => self.kind.decode_be(&gzip_decompress(data)?),
             TileColumn::Compressed => self.decode_compressed(row, data, pixels)?,
         };
-        fit_len(&mut values, pixels);
+        // A tile short of its pixels would leave fill in the image.
+        if crate::image::image_len(&values) != pixels {
+            return Err(Error::DecompressionError(
+                "tile holds the wrong number of pixels",
+            ));
+        }
         Ok(values)
     }
 
@@ -1109,8 +1138,8 @@ impl<'a> Tiles<'a> {
     /// rectangle: appending is only correct in the special case
     /// `ZTILE1 == ZNAXIS1`, where a tile happens to span whole image rows.
     fn scatter<T: TileValue>(&self, total_pixels: usize, bytes: &TileBytes<'_>) -> Result<Vec<T>> {
-        let rows = self.grid.len().min(self.naxis2);
-        let mut output = alloc::vec![T::default(); total_pixels];
+        let rows = self.grid.len();
+        let mut output = try_zeroed(total_pixels)?;
         // Each band of the output is filled by its own run of tiles, so bands
         // decode independently (in parallel with the `parallel` feature).
         let (band_len, tiles_per_band) = self.grid.bands();
@@ -1379,7 +1408,7 @@ fn plio_decompress(data: &[u8], npix: usize) -> Result<Vec<i32>> {
     } else {
         ((word(5)? << 15) + word(4)?, word(2)? + 1)
     };
-    let mut px = alloc::vec![0i32; npix];
+    let mut px = try_zeroed(npix)?;
     if npix == 0 || lllen <= 0 {
         return Ok(px);
     }

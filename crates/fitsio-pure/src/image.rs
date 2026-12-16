@@ -244,7 +244,7 @@ fn physical_into<O, F>(
 }
 
 /// The number of pixels in `data`.
-fn image_len(data: &ImageData) -> usize {
+pub(crate) fn image_len(data: &ImageData) -> usize {
     match data {
         ImageData::U8(v) => v.len(),
         ImageData::I16(v) => v.len(),
@@ -462,7 +462,8 @@ fn physical_blank(raw: &ImageData, cards: &[Card]) -> Option<i64> {
 /// `read_image_physical` followed by a cast. Works for plain and
 /// tile-compressed images.
 pub fn read_image_physical_f32(fits_data: &[u8], hdu: &Hdu) -> Result<Vec<f32>> {
-    let mut out = vec![0f32; image_pixels(hdu)?];
+    crate::physical::check_header(fits_data, hdu)?;
+    let mut out = crate::tiled::try_zeroed(image_pixels(hdu)?)?;
     read_image_physical_into_f32(fits_data, hdu, &mut out)?;
     Ok(out)
 }
