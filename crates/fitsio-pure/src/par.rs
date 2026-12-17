@@ -87,3 +87,30 @@ where
         items.into_iter().try_for_each(f)
     }
 }
+
+/// Runs `here` on this thread while `elsewhere` runs on the thread pool with
+/// the `parallel` feature, and one after the other without it. Only
+/// `elsewhere` needs to be `Send`, so `here` can do I/O on a reader that
+/// isn't.
+#[cfg(feature = "std")]
+pub(crate) fn overlap<A, B, RA, RB>(here: A, elsewhere: B) -> (RA, RB)
+where
+    A: FnOnce() -> RA,
+    B: FnOnce() -> RB + Send,
+    RB: Send,
+{
+    #[cfg(feature = "parallel")]
+    {
+        let mut other = None;
+        let mine = rayon::in_place_scope(|scope| {
+            scope.spawn(|_| other = Some(elsewhere()));
+            here()
+        });
+        (mine, other.expect("a scope waits for the tasks it spawns"))
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let mine = here();
+        (mine, elsewhere())
+    }
+}

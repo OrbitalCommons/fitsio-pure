@@ -8,6 +8,7 @@ publish = false
 default = ["pure"]
 pure = ["dep:fitsio-pure"]
 cfitsio = ["dep:fitsio"]
+parallel = ["pure", "fitsio-pure/parallel"]
 
 [dependencies]
 fitsio-pure = { path = "../fitsio-pure", features = ["compat"], optional = true }
@@ -20,3 +21,8 @@ path = "src/main.rs"
 [[bin]]
 name = "column-benchmark"
 path = "src/column_bench.rs"
+
+[[bin]]
+name = "physical-benchmark"
+path = "src/physical_bench.rs"
+required-features = ["pure"]
