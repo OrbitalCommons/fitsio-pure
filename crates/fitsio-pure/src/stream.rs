@@ -36,10 +36,34 @@ use crate::hdu::{
 use crate::header::{header_byte_len, parse_header_blocks, Card};
 use crate::image::{bytes_per_pixel, image_dimensions, Blank, ImageData, Physical, Region};
 use crate::physical::{box_len, for_each_run, plain_layout, Scaling};
-use crate::tiled::{checked_pixels, try_zeroed, Tiles};
+use crate::tiled::{checked_pixels, try_zeroed, TileSpan, Tiles};
 
 /// Bytes of the data unit read and converted at a time.
 const CHUNK_SIZE: usize = 1 << 20;
+
+/// Bytes of compressed tiles in a batch of a tile-compressed read. Two
+/// batches are held at once: one decoding while the next is read. Big enough
+/// that a batch keeps every core busy.
+const TILE_BATCH: usize = 1 << 22;
+
+/// The tiles of a batch, read in one go.
+struct TileBatch {
+    bytes: Vec<u8>,
+    /// Each tile's table row and offset in `bytes`, sorted by row.
+    index: Vec<(usize, usize)>,
+}
+
+impl TileBatch {
+    /// The `len` bytes of the tile at table row `row`.
+    fn tile(&self, row: usize, len: usize) -> Result<&[u8]> {
+        let i = self
+            .index
+            .binary_search_by_key(&row, |&(r, _)| r)
+            .map_err(|_| Error::DecompressionError("tile not read"))?;
+        let at = self.index[i].1;
+        Ok(&self.bytes[at..at + len])
+    }
+}
 
 /// Moves a seekable reader forward by `n` bytes.
 type SkipFn<R> = fn(&mut R, u64) -> io::Result<()>;
@@ -454,8 +478,8 @@ impl<R: Read> FitsReader<R> {
 
     /// Fills `out` with the box `bounds` of the current tile-compressed
     /// image. Only the table rows and the tiles overlapping the box are
-    /// read, about [`CHUNK_SIZE`] bytes of tiles at a time, each batch decoded
-    /// straight into `out`.
+    /// read, about [`TILE_BATCH`] bytes of tiles at a time, each batch decoded
+    /// straight into `out` while the next is read.
     fn physical_tiles<T: Physical>(
         &mut self,
         hdu: &Hdu,
@@ -492,62 +516,93 @@ impl<R: Read> FitsReader<R> {
             return crate::physical::fill(&raw, &hdu, bounds, scaling, out);
         }
 
-        let put = |values: &ImageData, at: usize, dst: &mut [T]| scaling.convert(values, at, dst);
-        let mut buf: Vec<u8> = Vec::new();
-        let (mut slab, mut next, mut out_at) = (0, 0, 0);
+        // Batches of whole slabs whose tiles hold about TILE_BATCH bytes.
+        let mut batches = Vec::new();
+        let (mut slab, mut next) = (0, 0);
         while slab < slabs.len() {
-            // A batch of whole slabs whose tiles hold about CHUNK_SIZE bytes.
             let (first_slab, first_span) = (slab, next);
             let mut bytes = 0;
-            while slab < slabs.len() && (slab == first_slab || bytes < CHUNK_SIZE) {
+            while slab < slabs.len() && (slab == first_slab || bytes < TILE_BATCH) {
                 while next < spans.len() && spans[next].0 == slab {
                     bytes += spans[next].2.len;
                     next += 1;
                 }
                 slab += 1;
             }
-            let batch_spans = &spans[first_span..next];
-            buf.clear();
-            let mut index = Vec::with_capacity(batch_spans.len());
-            if let (Some(first), Some(last)) = (batch_spans.first(), batch_spans.last()) {
-                let (start, end) = (first.2.offset, last.2.offset + last.2.len);
-                if end - start <= 2 * bytes {
-                    // Gaps are small: read the batch's whole range at once.
-                    buf.try_reserve(end - start).map_err(alloc_error)?;
-                    buf.resize(end - start, 0);
-                    self.seek_data(start)?;
-                    self.read_data(&mut buf)?;
-                    index.extend(
-                        batch_spans
-                            .iter()
-                            .map(|&(_, row, s)| (row, s.offset - start)),
-                    );
-                } else {
-                    buf.try_reserve(bytes).map_err(alloc_error)?;
-                    for &(_, row, span) in batch_spans {
-                        self.seek_data(span.offset)?;
-                        let at = buf.len();
-                        buf.resize(at + span.len, 0);
-                        self.read_data(&mut buf[at..])?;
-                        index.push((row, at));
-                    }
-                }
-            }
-            index.sort_unstable();
-            let buf = &buf;
-            let index = &index;
-            let lookup = move |row: usize, _offset: usize, len: usize| -> Result<&[u8]> {
-                let i = index
-                    .binary_search_by_key(&row, |&(r, _)| r)
-                    .map_err(|_| Error::DecompressionError("tile not read"))?;
-                Ok(&buf[index[i].1..index[i].1 + len])
-            };
-            let batch = &slabs[first_slab..slab];
+            batches.push((first_slab..slab, &spans[first_span..next], bytes));
+        }
+
+        let put = |values: &ImageData, at: usize, dst: &mut [T]| scaling.convert(values, at, dst);
+        let (tiles, put) = (&tiles, &put);
+        let Some((_, first, bytes)) = batches.first() else {
+            return Ok(());
+        };
+        let mut current = self.read_batch(first, *bytes, Vec::new())?;
+        let mut spare = Vec::new();
+        let mut rest = out;
+        for (k, (slab_range, _, _)) in batches.iter().enumerate() {
+            let batch = &slabs[slab_range.clone()];
             let len: usize = batch.iter().map(|s| s.len).sum();
-            tiles.fill_slabs(batch, &mut out[out_at..out_at + len], &lookup, &put)?;
-            out_at += len;
+            let (dst, tail) = core::mem::take(&mut rest).split_at_mut(len);
+            rest = tail;
+            let following = batches.get(k + 1);
+            // Read the next batch while this one decodes.
+            let (read, (filled, done)) = crate::par::overlap(
+                || {
+                    following
+                        .map(|&(_, spans, bytes)| {
+                            self.read_batch(spans, bytes, core::mem::take(&mut spare))
+                        })
+                        .transpose()
+                },
+                move || {
+                    let lookup = |row: usize, _offset: usize, len: usize| current.tile(row, len);
+                    let filled = tiles.fill_slabs(batch, dst, &lookup, put);
+                    (filled, current)
+                },
+            );
+            filled?;
+            spare = done.bytes;
+            match read? {
+                Some(batch) => current = batch,
+                None => break,
+            }
         }
         Ok(())
+    }
+
+    /// Reads the tiles `spans` (holding `bytes` in all) into `buf`.
+    fn read_batch(
+        &mut self,
+        spans: &[(usize, usize, TileSpan)],
+        bytes: usize,
+        mut buf: Vec<u8>,
+    ) -> Result<TileBatch> {
+        buf.clear();
+        let mut index = Vec::new();
+        index.try_reserve_exact(spans.len()).map_err(alloc_error)?;
+        if let (Some(first), Some(last)) = (spans.first(), spans.last()) {
+            let (start, end) = (first.2.offset, last.2.offset + last.2.len);
+            if end - start <= 2 * bytes {
+                // Gaps are small: read the batch's whole range at once.
+                buf.try_reserve(end - start).map_err(alloc_error)?;
+                buf.resize(end - start, 0);
+                self.seek_data(start)?;
+                self.read_data(&mut buf)?;
+                index.extend(spans.iter().map(|&(_, row, s)| (row, s.offset - start)));
+            } else {
+                buf.try_reserve(bytes).map_err(alloc_error)?;
+                for &(_, row, span) in spans {
+                    self.seek_data(span.offset)?;
+                    let at = buf.len();
+                    buf.resize(at + span.len, 0);
+                    self.read_data(&mut buf[at..])?;
+                    index.push((row, at));
+                }
+            }
+        }
+        index.sort_unstable();
+        Ok(TileBatch { bytes: buf, index })
     }
 
     /// Moves forward to byte `offset` of the current data unit, or past its

@@ -440,6 +440,29 @@ fn a_heap_out_of_table_order_streams_the_same() {
     check_file(&file, "reversed heap");
 }
 
+/// An image whose tiles fill several of a stream read's batches, so batches
+/// are read while earlier ones decode.
+#[test]
+fn compressed_reads_spanning_many_batches() {
+    let dims = [1500, 2000];
+    let mut rng = Lcg(5);
+    // Noise barely compresses: about 2 bytes a pixel, 6 MB in all.
+    let pixels: Vec<i16> = (0..dims[0] * dims[1])
+        .map(|_| rng.below(1 << 16) as i16)
+        .collect();
+    let mut file = serialize_header(&build_primary_header(8, &[]).unwrap()).unwrap();
+    file.extend(compress_image_hdu(&dims, &pixels, &TileCompression::rice(), &[]).unwrap());
+    let parsed = parse_fits(&file).unwrap();
+    assert!(parsed.hdus[1].data_len > 5 << 20);
+    check_hdu(&file, &parsed.hdus[1], 1, "many batches", 1);
+    // A narrow box reads each of its tiles on its own, still in batches.
+    let region = Region::Box(vec![700..710, 100..1900]);
+    let want: Vec<f32> = read_physical(&file, &parsed.hdus[1], &region, Blank::Nan).unwrap();
+    let mut reader = reader_at(FitsReader::new(ReadOnly(&file[..])), 1);
+    let got: Vec<f32> = reader.read_physical(&region, Blank::Nan).unwrap();
+    assert_eq!(bits32(&got), bits32(&want));
+}
+
 #[test]
 fn blank_policies() {
     let pixels: [i16; 4] = [7, -0, 3, 7];

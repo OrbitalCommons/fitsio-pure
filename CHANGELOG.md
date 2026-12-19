@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **`FitsReader::read_physical` on a tile-compressed image is no longer about twice as slow as reading the file into memory first with the `parallel` feature.** The stream decoded tiles in 1 MB batches, and read each batch only after the one before had decoded, so most cores sat idle between small batches. Batches are now 4 MB, and each is read while the one before it decodes. At most two batches of compressed tiles are held at once.
+
+  On 64 cores, a whole-image read takes:
+
+  | Image | Stream before | Stream after | In memory, with the file read |
+  |---|---|---|---|
+  | 26 MP `RICE_1` | 111 ms | about 60–70 ms | about 65–80 ms |
+  | MWA `RICE_1` | 31 ms | about 18–22 ms | about 17–20 ms |
+
+  Single-threaded reads are unchanged.
+
+### Added
+
+- `physical-benchmark` in `fits-benchmark`: times stream against in-memory physical reads, whole and by box, on given files or a synthetic `RICE_1` image. `--max-ratio R` fails if a whole-image stream read is more than `R` times the in-memory one.
+
 ## 0.31.0
 
 A minor release with physical (scaled `f32`/`f64`) reads of a whole image or a region, from memory or any `Read`. Tile-compressed images are decoded one tile at a time. A tile-compressed header that lies about the image size is now an error on every read path.
