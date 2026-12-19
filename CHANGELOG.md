@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`bintable::read_binary_columns_into`: several columns of a row range into caller-owned buffers, in one pass over the rows.** Each `read_binary_column_range` call parses the column cards again, allocates a `Vec` and makes its own pass over the rows, so reading several columns of a large table in chunks parses and allocates per chunk and column. The new function takes the columns from `parse_binary_table_columns` once, and a `BinaryColumnBuffer` per column (`Float(&mut [f32])`, `Double(&mut [f64])`, …). Values equal `read_binary_column_range`'s bit for bit; `TSCALn`, `TZEROn` and `TNULLn` are not applied, as there. Fixed-width columns only (logical, integer, float, complex); string, bit and variable-length columns, and buffers of the wrong type or length, are `Error::InvalidValue`.
+- `table-benchmark` in `fits-benchmark`: times reading three `E` columns of a synthetic table with `read_binary_column`, `read_binary_column_range` per chunk, and `read_binary_columns_into` whole and per chunk, and counts their allocations.
+
 ## 0.31.3
 
 A patch release fixing 0.31.2's cache of where each file's HDUs lie: a file rewritten at the same length could reopen with a false "changed on disk" error or the wrong HDU count. 0.31.2 is yanked.
