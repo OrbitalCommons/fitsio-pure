@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.31.1
+
+A patch release: with the `parallel` feature, streaming physical reads of tile-compressed images no longer take about twice as long as reading the file into memory first.
+
+- **cargo-semver-checks against 0.31.0** (`--all-features`, patch release): 229 checks, all pass.
+- **Checks against this release:**
+  - FastFitsCutter, soar-video, Transit-Detector, serialimage, refimage and AstroBurst pass against it unchanged.
+  - rustafits builds, and its tests pass but for its existing timing test.
 
 ### Fixed
 
