@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.31.2
+
+A patch release: compat `FitsFile::open` no longer parses every header in full, and reopening a file reuses its HDU index, so reopening a many-HDU file per read is about 10x faster.
+
+- **cargo-semver-checks against 0.31.1** (`--all-features`, patch release): 229 checks, all pass.
+- **Checks against this release:**
+  - FastFitsCutter, soar-video, Transit-Detector, serialimage, refimage and AstroBurst pass against it unchanged.
+  - rustafits builds, and its tests pass but for its existing timing test.
+  - mwalib's fitsio-pure port passes its 396 tests.
 
 ### Changed
 
