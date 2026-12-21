@@ -100,12 +100,9 @@ impl ImageType {
     }
 }
 
-fn validate_hdu_index(file: &FitsFile, hdu: &FitsHdu) -> Result<usize> {
-    let fits_data = file.parsed()?;
-    if hdu.number >= fits_data.len() {
-        return Err(Error::status(sys::END_OF_FILE));
-    }
-    Ok(hdu.number)
+/// HDU `hdu` of `file`, parsed, or `END_OF_FILE` if the file has no such HDU.
+fn core_hdu<'a>(file: &'a FitsFile, hdu: &FitsHdu) -> Result<&'a crate::hdu::Hdu> {
+    file.hdu_at(hdu.number)
 }
 
 /// Pixel types an image can be read as: `u8`, `i8`, `i16`, `u16`, `i32`,
@@ -265,8 +262,7 @@ fn read_into<T: FromPhysical>(
     if buf.is_empty() {
         return Ok(());
     }
-    let idx = validate_hdu_index(file, hdu)?;
-    let core = &file.parsed()?.hdus[idx];
+    let core = core_hdu(file, hdu)?;
     let naxes = match &core.info {
         crate::hdu::HduInfo::Primary { naxes, .. } | crate::hdu::HduInfo::Image { naxes, .. } => {
             naxes
@@ -443,8 +439,7 @@ fn read_groups<T: FromPhysical>(
     if out.is_empty() {
         return Ok(());
     }
-    let idx = validate_hdu_index(file, hdu)?;
-    let core = &file.parsed()?.hdus[idx];
+    let (idx, core) = (hdu.number, core_hdu(file, hdu)?);
     let crate::hdu::HduInfo::RandomGroups {
         bitpix,
         naxes,
@@ -573,9 +568,7 @@ where
     R: FnOnce(&[usize]) -> Result<Vec<(usize, usize)>>,
 {
     use crate::hdu::HduInfo;
-    let idx = validate_hdu_index(file, hdu)?;
-    let parsed = file.parsed()?;
-    let core_hdu = &parsed.hdus[idx];
+    let core_hdu = core_hdu(file, hdu)?;
     let naxes = match &core_hdu.info {
         HduInfo::Primary { naxes, .. } | HduInfo::Image { naxes, .. } => naxes,
         HduInfo::CompressedImage { znaxes, .. } => znaxes,
@@ -964,9 +957,7 @@ struct ImageStorage {
 }
 
 fn image_storage(file: &FitsFile, hdu: &FitsHdu) -> Result<ImageStorage> {
-    let idx = validate_hdu_index(file, hdu)?;
-    let parsed = file.parsed()?;
-    let core = &parsed.hdus[idx];
+    let (idx, core) = (hdu.number, core_hdu(file, hdu)?);
     let bitpix = match &core.info {
         crate::hdu::HduInfo::Primary { bitpix, .. } | crate::hdu::HduInfo::Image { bitpix, .. } => {
             *bitpix
@@ -1132,8 +1123,8 @@ fn region_runs(naxes: &[usize], ranges: &[std::ops::Range<usize>]) -> Result<Vec
 
 /// The image's axis lengths, `NAXIS1` first.
 fn naxes(file: &FitsFile, hdu: &FitsHdu) -> Result<Vec<usize>> {
-    let idx = validate_hdu_index(file, hdu)?;
-    match &file.parsed()?.hdus[idx].info {
+    let idx = hdu.number;
+    match &core_hdu(file, hdu)?.info {
         crate::hdu::HduInfo::Primary { naxes, .. } | crate::hdu::HduInfo::Image { naxes, .. } => {
             Ok(naxes.clone())
         }

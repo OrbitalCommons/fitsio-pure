@@ -20,6 +20,7 @@ pub mod errors;
 pub mod fitsfile;
 /// HDU handle and metadata queries.
 pub mod hdu;
+mod hdu_index;
 /// Header keyword read/write traits.
 pub mod headers;
 /// Image pixel read/write traits and types.

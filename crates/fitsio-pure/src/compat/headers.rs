@@ -38,10 +38,7 @@ fn find_card(
     // cfitsio ignores blanks around the name, so a name padded to 8 bytes
     // as it sits on the card still matches.
     let name = name.trim();
-    let fits_data = file.parsed()?;
-    let core_hdu = fits_data
-        .get(hdu.number)
-        .ok_or(Error::status(sys::END_OF_FILE))?;
+    let core_hdu = file.hdu_at(hdu.number)?;
 
     // Like cfitsio, match keywords ignoring case, and refuse to read an
     // undefined value as any type.
@@ -153,10 +150,7 @@ fn read_long_string_key(
 /// on the card: what follows `= `, or a `HIERARCH` card's `=`. `CONTINUE`
 /// cards after it are not part of it.
 fn value_field(file: &FitsFile, hdu: &FitsHdu, name: &str) -> Result<Vec<u8>> {
-    let core_hdu = file
-        .parsed()?
-        .get(hdu.number)
-        .ok_or(Error::status(sys::END_OF_FILE))?;
+    let core_hdu = file.hdu_at(hdu.number)?;
     let mut header = vec![0u8; core_hdu.data_start - core_hdu.header_start];
     file.read_at(core_hdu.header_start, &mut header)?;
     for card in header.chunks_exact(crate::CARD_SIZE) {

@@ -99,6 +99,14 @@ fn is_commentary_keyword(keyword: &[u8; 8]) -> bool {
 
 /// Parse a single 80-byte FITS header card.
 pub fn parse_card(card_bytes: &[u8; CARD_SIZE]) -> Result<Card> {
+    decode_card(card_bytes, true)
+}
+
+/// [`parse_card`], keeping the comment only if `comments`: a card's value
+/// without the allocation its comment takes. Fails exactly when
+/// [`parse_card`] does.
+pub(crate) fn decode_card(card_bytes: &[u8; CARD_SIZE], comments: bool) -> Result<Card> {
+    let text = |text: &str| (comments && !text.is_empty()).then(|| String::from(text));
     let mut keyword = [b' '; 8];
     keyword.copy_from_slice(&card_bytes[..8]);
 
@@ -119,15 +127,11 @@ pub fn parse_card(card_bytes: &[u8; CARD_SIZE]) -> Result<Card> {
     }
 
     if is_commentary_keyword(&keyword) {
-        let text_bytes = &card_bytes[8..CARD_SIZE];
-        let text = str::from_utf8(text_bytes)
-            .map_err(|_| Error::InvalidHeader("non-UTF8 card data"))?
-            .trim_end();
-        let comment = if text.is_empty() {
-            None
-        } else {
-            Some(String::from(text))
-        };
+        let comment = text(
+            str::from_utf8(&card_bytes[8..CARD_SIZE])
+                .map_err(|_| Error::InvalidHeader("non-UTF8 card data"))?
+                .trim_end(),
+        );
         return Ok(Card {
             keyword,
             value: None,
@@ -144,12 +148,16 @@ pub fn parse_card(card_bytes: &[u8; CARD_SIZE]) -> Result<Card> {
             Some((val, comment)) => Ok(Card {
                 keyword,
                 value: Some(val),
-                comment: comment.map(String::from),
+                comment: comment.and_then(|c| comments.then(|| String::from(c))),
             }),
             None => {
                 let field_str = str::from_utf8(value_field)
                     .map_err(|_| Error::InvalidHeader("non-UTF8 card data"))?;
-                let comment = extract_comment_from_empty_value(field_str);
+                let comment = if comments {
+                    extract_comment_from_empty_value(field_str)
+                } else {
+                    None
+                };
                 // A blank value field (nothing but a comment) is FITS's
                 // undefined value; anything else is a value we can't parse.
                 let blank = field_str.split(" /").next().unwrap_or("").trim().is_empty();
@@ -161,21 +169,42 @@ pub fn parse_card(card_bytes: &[u8; CARD_SIZE]) -> Result<Card> {
             }
         }
     } else {
-        let text_bytes = &card_bytes[8..CARD_SIZE];
-        let text = str::from_utf8(text_bytes)
-            .map_err(|_| Error::InvalidHeader("non-UTF8 card data"))?
-            .trim_end();
-        let comment = if text.is_empty() {
-            None
-        } else {
-            Some(String::from(text))
-        };
+        let comment = text(
+            str::from_utf8(&card_bytes[8..CARD_SIZE])
+                .map_err(|_| Error::InvalidHeader("non-UTF8 card data"))?
+                .trim_end(),
+        );
         Ok(Card {
             keyword,
             value: None,
             comment,
         })
     }
+}
+
+/// Whether [`parse_card`] would read `card_bytes`, and its error if not,
+/// without decoding it.
+#[cfg(feature = "compat")]
+pub(crate) fn check_card(card_bytes: &[u8; CARD_SIZE]) -> Result<()> {
+    let keyword = &card_bytes[..8];
+    if !keyword.iter().all(|b| (b' '..=b'~').contains(b)) {
+        return Err(Error::InvalidKeyword);
+    }
+    if keyword == b"END     " {
+        return Ok(());
+    }
+    let is_value = card_bytes[8] == b'='
+        && !is_commentary_keyword(&card_bytes[..8].try_into().expect("8 bytes"));
+    let field = if is_value {
+        &card_bytes[if card_bytes[9] == b' ' { 10 } else { 9 }..]
+    } else {
+        &card_bytes[8..]
+    };
+    if str::from_utf8(field).is_ok() {
+        return Ok(());
+    }
+    // A value field that isn't UTF-8 may still parse as a value.
+    decode_card(card_bytes, false).map(|_| ())
 }
 
 fn extract_comment_from_empty_value(field: &str) -> Option<String> {
@@ -196,6 +225,78 @@ fn extract_comment_from_empty_value(field: &str) -> Option<String> {
 }
 
 const KW_CONTINUE: [u8; 8] = *b"CONTINUE";
+
+/// Whether `keyword` is one an HDU's kind, shape and data length are read
+/// from (`crate::hdu`'s `parse_hdu_info` and `compute_data_byte_len`).
+#[cfg(feature = "compat")]
+fn is_structural(keyword: &[u8]) -> bool {
+    let end = keyword
+        .iter()
+        .rposition(|&b| b != b' ')
+        .map_or(0, |i| i + 1);
+    let keyword = &keyword[..end];
+    let numbered = |prefix: &[u8]| {
+        keyword
+            .strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+    };
+    matches!(
+        keyword,
+        b"BITPIX"
+            | b"NAXIS"
+            | b"GROUPS"
+            | b"PCOUNT"
+            | b"GCOUNT"
+            | b"XTENSION"
+            | b"TFIELDS"
+            | b"ZIMAGE"
+            | b"ZBITPIX"
+            | b"ZNAXIS"
+            | b"ZCMPTYPE"
+            | b"ZVAL1"
+            | b"ZVAL2"
+    ) || numbered(b"NAXIS")
+        || numbered(b"ZNAXIS")
+        || numbered(b"ZTILE")
+}
+
+/// The cards of a header that its HDU's kind, shape and data length are read
+/// from, as [`parse_header_blocks`] reads them: the first card, the
+/// structural keywords (without their comments) and the `CONTINUE` cards
+/// after them. Every card up to `END` is checked, so this fails exactly when
+/// [`parse_header_blocks`] does, with the same error, but the other cards
+/// are not decoded.
+#[cfg(feature = "compat")]
+pub(crate) fn skim_header_blocks(data: &[u8]) -> Result<Vec<Card>> {
+    if data.len() < BLOCK_SIZE {
+        return Err(Error::UnexpectedEof);
+    }
+    let mut cards = Vec::new();
+    let mut kept_last = false;
+    let whole = data.len() / BLOCK_SIZE * BLOCK_SIZE;
+    for (i, bytes) in data[..whole].chunks_exact(CARD_SIZE).enumerate() {
+        let bytes: &[u8; CARD_SIZE] = bytes.try_into().expect("a card's bytes");
+        check_card(bytes)?;
+        let keyword = &bytes[..8];
+        if keyword == b"END     " {
+            merge_continue_cards(&mut cards);
+            return Ok(cards);
+        }
+        // A CONTINUE card belongs to the card before it, and holds its text
+        // where a comment would be.
+        let keep = i == 0
+            || if keyword == KW_CONTINUE {
+                kept_last
+            } else {
+                is_structural(keyword)
+            };
+        if keep {
+            cards.push(decode_card(bytes, keyword == KW_CONTINUE)?);
+        }
+        kept_last = keep;
+    }
+    Err(Error::UnexpectedEof)
+}
 
 /// Parse consecutive 2880-byte header blocks until the END card is found.
 ///

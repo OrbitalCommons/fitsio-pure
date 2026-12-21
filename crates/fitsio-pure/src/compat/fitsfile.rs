@@ -9,6 +9,7 @@ use super::compression::CompressSpec;
 use super::disk::DiskFile;
 use super::errors::{Error, Result};
 use super::hdu::FitsHdu;
+use super::hdu_index::{self, FileKey, Index};
 use super::images::ImageDescription;
 use super::sys;
 use super::tables::TableLayout;
@@ -62,7 +63,28 @@ enum Storage {
         file: DiskFile,
         len: usize,
         loaded: OnceLock<Vec<u8>>,
+        /// Where the HDUs lie, once known for this file.
+        headers: OnceLock<DiskHeaders>,
+        /// The file's identity, for the process-wide [`hdu_index`] cache.
+        key: Option<FileKey>,
+        /// An index of the file from that cache, not yet checked against it.
+        cached: Option<Index>,
     },
+}
+
+/// The HDUs of a file on disk: where each lies, from a skim of the headers
+/// when the file was opened, and each header's cards, parsed when its HDU
+/// is first used.
+struct DiskHeaders {
+    spans: Index,
+    hdus: Box<[OnceLock<crate::hdu::Hdu>]>,
+}
+
+impl DiskHeaders {
+    fn new(spans: Index) -> Self {
+        let hdus = spans.iter().map(|_| OnceLock::new()).collect();
+        DiskHeaders { spans, hdus }
+    }
 }
 
 /// Builder for creating a new FITS file.
@@ -82,6 +104,16 @@ pub trait DescribesHdu {
         &self,
         fits_data: &'a crate::hdu::FitsData,
     ) -> Result<(usize, &'a crate::hdu::Hdu)>;
+
+    /// The index of the HDU this describes in `file`, as [`get_hdu`]
+    /// finds it in the file's parse. The implementations here read only the
+    /// headers they need.
+    ///
+    /// [`get_hdu`]: DescribesHdu::get_hdu
+    #[doc(hidden)]
+    fn index_in(&self, file: &FitsFile) -> Result<usize> {
+        self.get_hdu(file.parsed()?).map(|(index, _)| index)
+    }
 }
 
 impl DescribesHdu for usize {
@@ -94,6 +126,26 @@ impl DescribesHdu for usize {
             .map(|hdu| (*self, hdu))
             .ok_or(Error::status(sys::END_OF_FILE))
     }
+
+    fn index_in(&self, file: &FitsFile) -> Result<usize> {
+        file.hdu_at(*self).map(|_| *self)
+    }
+}
+
+/// Whether `hdu`'s `EXTNAME`, or failing that its `HDUNAME`, is `name`,
+/// ignoring case, as cfitsio matches them.
+fn has_name(hdu: &crate::hdu::Hdu, name: &str) -> bool {
+    // Like cfitsio, only the first card with the keyword counts.
+    let named = |keyword: &str| {
+        matches!(
+            hdu.cards
+                .iter()
+                .find(|card| card.keyword_str() == keyword)
+                .and_then(|card| card.value.as_ref()),
+            Some(crate::value::Value::String(s)) if s.trim().eq_ignore_ascii_case(name)
+        )
+    };
+    named("EXTNAME") || named("HDUNAME")
 }
 
 /// Matches the first HDU whose `EXTNAME`, or failing that `HDUNAME`, equals the
@@ -103,21 +155,21 @@ impl DescribesHdu for &str {
         &self,
         fits_data: &'a crate::hdu::FitsData,
     ) -> Result<(usize, &'a crate::hdu::Hdu)> {
-        // Like cfitsio, only the first card with the keyword counts.
-        let named = |hdu: &crate::hdu::Hdu, keyword: &str| {
-            matches!(
-                hdu.cards
-                    .iter()
-                    .find(|card| card.keyword_str() == keyword)
-                    .and_then(|card| card.value.as_ref()),
-                Some(crate::value::Value::String(s)) if s.trim().eq_ignore_ascii_case(self)
-            )
-        };
         fits_data
             .iter()
             .enumerate()
-            .find(|(_, hdu)| named(hdu, "EXTNAME") || named(hdu, "HDUNAME"))
+            .find(|(_, hdu)| has_name(hdu, self))
             .ok_or(Error::status(sys::BAD_HDU_NUM))
+    }
+
+    /// Reads headers in order, up to the first with the name.
+    fn index_in(&self, file: &FitsFile) -> Result<usize> {
+        for index in 0..file.num_hdus()? {
+            if has_name(file.hdu_at(index)?, self) {
+                return Ok(index);
+            }
+        }
+        Err(Error::status(sys::BAD_HDU_NUM))
     }
 }
 
@@ -128,15 +180,27 @@ impl DescribesHdu for String {
     ) -> Result<(usize, &'a crate::hdu::Hdu)> {
         self.as_str().get_hdu(fits_data)
     }
+
+    fn index_in(&self, file: &FitsFile) -> Result<usize> {
+        self.as_str().index_in(file)
+    }
 }
 
 impl FitsFile {
     /// Open an existing FITS file in read-only mode.
     ///
-    /// Only the headers are read here. Image reads then read just the pixels
-    /// they return, so cutting a small region from a large image is fast and
-    /// uses little memory. A tile-compressed image read reads its own data
-    /// unit. Table reads read just the rows they return.
+    /// Only the headers are read here, and only skimmed: each HDU's header
+    /// is fully parsed when the HDU is first used. Image reads then read just
+    /// the pixels they return, so cutting a small region from a large image
+    /// is fast and uses little memory. A tile-compressed image read reads its
+    /// own data unit. Table reads read just the rows they return.
+    ///
+    /// Where a file's HDUs lie is kept for the process, so reopening a file
+    /// that hasn't changed (the same device, inode, length and modification
+    /// time) reads only the headers of the HDUs it uses, each checked against
+    /// what was kept. The last 256 files opened are kept; the
+    /// `FITSIO_PURE_HDU_INDEX_CACHE` environment variable sets another count,
+    /// and `0` turns this off.
     ///
     /// A gzip-compressed file (`.fits.gz`, `.fit.gz`) is decompressed into
     /// memory, as cfitsio does.
@@ -144,7 +208,8 @@ impl FitsFile {
         let path = path.as_ref();
         let not_opened = |_| Error::status(sys::FILE_NOT_OPENED);
         let mut file = std::fs::File::open(path).map_err(not_opened)?;
-        let len = file.metadata().map_err(not_opened)?.len() as usize;
+        let meta = file.metadata().map_err(not_opened)?;
+        let len = meta.len() as usize;
         let mut magic = [0u8; 2];
         let storage = if len >= magic.len()
             && file.read_exact(&mut magic).is_ok()
@@ -155,10 +220,14 @@ impl FitsFile {
             file.read_to_end(&mut data)?;
             Storage::Memory(crate::gzip::decompress(&data)?)
         } else {
+            let key = FileKey::of(&meta);
             Storage::Disk {
                 file: DiskFile::new(file, len),
                 len,
                 loaded: OnceLock::new(),
+                headers: OnceLock::new(),
+                cached: key.and_then(hdu_index::get),
+                key,
             }
         };
         let file = FitsFile {
@@ -181,8 +250,122 @@ impl FitsFile {
         if &first != b"SIMPLE  " {
             return Err(Error::status(sys::UNKNOWN_REC));
         }
-        file.parsed()?;
+        match &file.storage {
+            // A cached index is checked when an HDU is first used.
+            Storage::Disk {
+                headers,
+                cached: None,
+                ..
+            } => {
+                let _ = headers.set(DiskHeaders::new(file.scan()?));
+            }
+            Storage::Disk { .. } => {}
+            Storage::Memory(_) => {
+                file.parsed()?;
+            }
+        }
         Ok(file)
+    }
+
+    /// Walks the headers of a file on disk, skimming each, and caches where
+    /// its HDUs lie for later opens. Fails as parsing the headers would.
+    fn scan(&self) -> Result<Index> {
+        let Storage::Disk { file, len, key, .. } = &self.storage else {
+            unreachable!("only files on disk are scanned")
+        };
+        // Each header block is read on its own, not with the rest of its
+        // cache block: a file reopened for every read of one of many HDUs
+        // would otherwise read 64 KiB per header to see 2880 bytes.
+        let spans: Index =
+            crate::hdu::scan_fits_headers(*len, |offset, buf| file.read_sparse_at(offset, buf))?
+                .into();
+        if let Some(key) = key {
+            hdu_index::insert(*key, spans.clone());
+        }
+        Ok(spans)
+    }
+
+    /// The HDUs of a file on disk. An index from the cache is checked first,
+    /// against the header of HDU `target` (or the primary's, if there is no
+    /// such HDU), and the file is walked again if that header has changed.
+    /// The bytes of the checked header are returned with the HDUs if it was
+    /// `target`'s.
+    fn disk_headers(&self, target: usize) -> Result<(&DiskHeaders, Option<Vec<u8>>)> {
+        let Storage::Disk {
+            headers,
+            cached,
+            key,
+            ..
+        } = &self.storage
+        else {
+            unreachable!("only files on disk have disk headers")
+        };
+        if let Some(found) = headers.get() {
+            return Ok((found, None));
+        }
+        let mut checked = None;
+        let spans = match cached {
+            Some(index) => {
+                let at = if target < index.len() { target } else { 0 };
+                let bytes = self.header_bytes(&index[at])?;
+                if crate::hdu::header_hash(&bytes) == index[at].header_hash {
+                    checked = (at == target).then_some(bytes);
+                    index.clone()
+                } else {
+                    if let Some(key) = key {
+                        hdu_index::remove(*key);
+                    }
+                    self.scan()?
+                }
+            }
+            None => self.scan()?,
+        };
+        // A concurrent caller may have set them first; either is the file's.
+        let _ = headers.set(DiskHeaders::new(spans));
+        let found = headers.get().expect("set immediately above");
+        Ok((found, checked))
+    }
+
+    /// The bytes of the header `span` describes.
+    fn header_bytes(&self, span: &crate::hdu::HduSpan) -> Result<Vec<u8>> {
+        let mut bytes = vec![0u8; span.data_start - span.header_start];
+        self.read_sparse_at(span.header_start, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// HDU `index` with its header parsed, or `END_OF_FILE` if the file has
+    /// no such HDU. From disk, only this HDU's header is read and parsed.
+    pub(crate) fn hdu_at(&self, index: usize) -> Result<&crate::hdu::Hdu> {
+        let end = || Error::status(sys::END_OF_FILE);
+        if !matches!(self.storage, Storage::Disk { .. }) {
+            return self.parsed()?.get(index).ok_or_else(end);
+        }
+        let (headers, checked) = self.disk_headers(index)?;
+        let span = headers.spans.get(index).ok_or_else(end)?;
+        let slot = &headers.hdus[index];
+        if let Some(hdu) = slot.get() {
+            return Ok(hdu);
+        }
+        let bytes = match checked {
+            Some(bytes) => bytes,
+            None => self.header_bytes(span)?,
+        };
+        if crate::hdu::header_hash(&bytes) != span.header_hash {
+            return Err(Error::Message(format!(
+                "{}: the header of HDU {index} changed on disk after the file was opened",
+                self.filename.display()
+            )));
+        }
+        let hdu = crate::hdu::Hdu {
+            info: span.info.clone(),
+            header_start: span.header_start,
+            data_start: span.data_start,
+            data_len: span.data_len,
+            cards: crate::header::parse_header_blocks(&bytes)?,
+        };
+        // A concurrent caller may have parsed it first; either parse is equal.
+        let _ = slot.set(hdu);
+        Ok(slot.get().expect("set immediately above"))
     }
 
     /// Open an existing FITS file for editing.
@@ -271,13 +454,13 @@ impl FitsFile {
         }
         let parsed = match &self.storage {
             Storage::Memory(data) => crate::hdu::parse_fits(data)?,
-            // Each header block is read on its own, not with the rest of its
-            // cache block: a file reopened for every read of one of many
-            // HDUs would otherwise read 64 KiB per header to see 2880 bytes.
-            Storage::Disk { file, len, .. } => {
-                crate::hdu::parse_fits_headers(*len, |offset, buf| {
-                    file.read_sparse_at(offset, buf)
-                })?
+            Storage::Disk { .. } => {
+                let count = self.disk_headers(0)?.0.spans.len();
+                crate::hdu::FitsData {
+                    hdus: (0..count)
+                        .map(|i| self.hdu_at(i).cloned())
+                        .collect::<Result<_>>()?,
+                }
             }
         };
         // A concurrent caller may have won the race; either parse is equivalent,
@@ -308,7 +491,7 @@ impl FitsFile {
         if let Some(layout) = layouts.get(&idx) {
             return Ok(layout.clone());
         }
-        let layout = Arc::new(TableLayout::parse(&self.parsed()?.hdus[idx])?);
+        let layout = Arc::new(TableLayout::parse(self.hdu_at(idx)?)?);
         layouts.insert(idx, layout.clone());
         Ok(layout)
     }
@@ -339,14 +522,15 @@ impl FitsFile {
 
     /// Return a handle to the HDU described by `desc` (index or name).
     pub fn hdu<D: DescribesHdu>(&self, desc: D) -> Result<FitsHdu> {
-        let (idx, _) = desc.get_hdu(self.parsed()?)?;
-        FitsHdu::at(self, idx)
+        FitsHdu::at(self, desc.index_in(self)?)
     }
 
     /// Return the number of HDUs in this file.
     pub fn num_hdus(&self) -> Result<usize> {
-        let fits_data = self.parsed()?;
-        Ok(fits_data.len())
+        match &self.storage {
+            Storage::Disk { .. } => Ok(self.disk_headers(0)?.0.spans.len()),
+            Storage::Memory(_) => Ok(self.parsed()?.len()),
+        }
     }
 
     /// Iterate over handles to the file's HDUs, primary first, as `fitsio`
@@ -450,7 +634,9 @@ impl FitsFile {
     pub fn data(&self) -> Result<&[u8]> {
         match &self.storage {
             Storage::Memory(data) => Ok(data),
-            Storage::Disk { file, len, loaded } => {
+            Storage::Disk {
+                file, len, loaded, ..
+            } => {
                 if let Some(data) = loaded.get() {
                     return Ok(data);
                 }
@@ -1632,5 +1818,93 @@ mod tests {
         drop(f);
         assert_ne!(inode(&path), after_flush);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    fn shape(f: &FitsFile, index: usize) -> Vec<usize> {
+        match f.hdu(index).unwrap().info {
+            crate::compat::hdu::HduInfo::ImageInfo { shape, .. } => shape,
+            other => panic!("not an image: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reopening_reuses_the_index_until_a_header_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.fits");
+        let (a, b) = two_image_file(&path);
+
+        let f = FitsFile::open(&path).unwrap();
+        assert!(matches!(f.storage, Storage::Disk { cached: None, .. }));
+        drop(f);
+        let f = FitsFile::open(&path).unwrap();
+        assert!(matches!(
+            f.storage,
+            Storage::Disk {
+                cached: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(shape(&f, 1), [5, 7]);
+        assert_eq!(f.hdu("B").unwrap().read_image::<Vec<u16>>(&f).unwrap(), b);
+        assert_eq!(f.num_hdus().unwrap(), 3);
+        drop(f);
+
+        // Swap image A's axes in place, keeping the file's length, inode and
+        // modification time: the cached index no longer matches its header.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let card = |name: &str, value: i64| format!("{name:<8}= {value:>20}");
+        for (from, to) in [
+            (card("NAXIS1", 7), card("NAXIS1", 0)),
+            (card("NAXIS2", 5), card("NAXIS2", 7)),
+            (card("NAXIS1", 0), card("NAXIS1", 5)),
+        ] {
+            let at = bytes
+                .windows(from.len())
+                .position(|w| w == from.as_bytes())
+                .unwrap();
+            bytes[at..at + to.len()].copy_from_slice(to.as_bytes());
+        }
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+
+        let f = FitsFile::open(&path).unwrap();
+        assert!(matches!(
+            f.storage,
+            Storage::Disk {
+                cached: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(shape(&f, 1), [7, 5]);
+        let pixels = f.hdu(1).unwrap().read_image::<Vec<u16>>(&f).unwrap();
+        assert_eq!(pixels, a);
+        drop(f);
+        // The file was walked again, and that walk is the one cached now.
+        let f = FitsFile::open(&path).unwrap();
+        assert_eq!(shape(&f, 1), [7, 5]);
+    }
+
+    #[test]
+    fn hdus_are_parsed_only_when_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.fits");
+        let (_, b) = two_image_file(&path);
+        let f = FitsFile::open(&path).unwrap();
+        assert_eq!(f.hdu(2).unwrap().read_image::<Vec<u16>>(&f).unwrap(), b);
+        let Storage::Disk { headers, .. } = &f.storage else {
+            panic!("on disk")
+        };
+        let parsed: Vec<bool> = headers
+            .get()
+            .unwrap()
+            .hdus
+            .iter()
+            .map(|h| h.get().is_some())
+            .collect();
+        assert_eq!(parsed, [false, false, true]);
     }
 }

@@ -26,3 +26,8 @@ path = "src/column_bench.rs"
 name = "physical-benchmark"
 path = "src/physical_bench.rs"
 required-features = ["pure"]
+
+[[bin]]
+name = "reopen-benchmark"
+path = "src/reopen_bench.rs"
+required-features = ["pure"]
