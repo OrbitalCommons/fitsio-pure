@@ -441,10 +441,7 @@ pub enum Column {
 }
 
 fn validate_hdu_index(file: &FitsFile, hdu: &FitsHdu) -> Result<usize> {
-    let fits_data = file.parsed()?;
-    if hdu.number >= fits_data.len() {
-        return Err(Error::status(sys::END_OF_FILE));
-    }
+    file.hdu_at(hdu.number)?;
     Ok(hdu.number)
 }
 
@@ -854,7 +851,7 @@ fn read_column(
     col_idx: usize,
     rows: Option<(usize, usize)>,
 ) -> Result<BinaryColumnData> {
-    let core_hdu = &file.parsed()?.hdus[idx];
+    let core_hdu = file.hdu_at(idx)?;
     let crate::hdu::HduInfo::BinaryTable { naxis1, naxis2, .. } = core_hdu.info else {
         return Err(Error::status(sys::NOT_BTABLE));
     };
@@ -960,8 +957,7 @@ pub trait ReadsColRange: Sized {
 
 fn resolve_column(file: &FitsFile, hdu: &FitsHdu, name: &str) -> Result<(usize, usize)> {
     let idx = validate_hdu_index(file, hdu)?;
-    let parsed = file.parsed()?;
-    let core_hdu = &parsed.hdus[idx];
+    let core_hdu = file.hdu_at(idx)?;
     let tfields = get_tfields(core_hdu)?;
     let col_idx = find_column_index(&core_hdu.cards, name, tfields)?;
     Ok((idx, col_idx))
@@ -1017,7 +1013,7 @@ fn resolve_layout(
 /// table's names come from its cached layout.
 fn resolve_read_column(file: &FitsFile, hdu: &FitsHdu, name: &str) -> Result<(usize, usize)> {
     let idx = validate_hdu_index(file, hdu)?;
-    let found = match file.parsed()?.hdus[idx].info {
+    let found = match file.hdu_at(idx)?.info {
         crate::hdu::HduInfo::BinaryTable { .. } => {
             match_column(&file.table_layout(idx)?.names, name).map(|col_idx| (idx, col_idx))
         }
@@ -1100,7 +1096,7 @@ fn write_col_inner(
     let (idx, col_idx, layout) = resolve_layout(file, hdu, name)?;
     let column = &layout.columns[col_idx];
     let rows = crate::bintable::column_data_rows(column, col_data)?;
-    let core_hdu = &file.parsed()?.hdus[idx];
+    let core_hdu = file.hdu_at(idx)?;
     let crate::hdu::HduInfo::BinaryTable { naxis1, naxis2, .. } = core_hdu.info else {
         return Err(Error::Message("HDU is not a binary table".to_string()));
     };
@@ -1204,7 +1200,7 @@ struct BitColumn {
 impl BitColumn {
     fn find(file: &FitsFile, hdu: &FitsHdu, name: &str) -> Result<BitColumn> {
         let idx = validate_hdu_index(file, hdu)?;
-        let core_hdu = &file.parsed()?.hdus[idx];
+        let core_hdu = file.hdu_at(idx)?;
         let crate::hdu::HduInfo::BinaryTable { naxis1, naxis2, .. } = core_hdu.info else {
             // A missing column is reported first, as cfitsio does.
             resolve_column(file, hdu, name)?;

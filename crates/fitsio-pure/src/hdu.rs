@@ -474,15 +474,85 @@ pub fn parse_fits(data: &[u8]) -> Result<FitsData> {
 /// asked for whole header blocks inside the file, so a file on disk can be
 /// parsed without reading its data units. The result is the same as
 /// [`parse_fits`] on the whole file.
-pub fn parse_fits_headers<R>(len: usize, mut read_at: R) -> Result<FitsData>
+pub fn parse_fits_headers<R>(len: usize, read_at: R) -> Result<FitsData>
 where
     R: FnMut(usize, &mut [u8]) -> Result<()>,
+{
+    let hdus = walk_headers(len, read_at, |header| {
+        Ok((parse_header_blocks(header)?, ()))
+    })?;
+    Ok(FitsData {
+        hdus: hdus.into_iter().map(|(hdu, ())| hdu).collect(),
+    })
+}
+
+/// Where an HDU lies in a file and what it holds, from a skim of its header.
+#[cfg(feature = "compat")]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HduSpan {
+    pub(crate) info: HduInfo,
+    pub(crate) header_start: usize,
+    pub(crate) data_start: usize,
+    pub(crate) data_len: usize,
+    /// [`header_hash`] of the header's bytes, `header_start..data_start`.
+    pub(crate) header_hash: u64,
+}
+
+/// [`parse_fits_headers`], decoding only the cards that say where each HDU
+/// lies and what it holds: the same HDUs, offsets and [`HduInfo`]s, and the
+/// same errors, without each header's other cards.
+#[cfg(feature = "compat")]
+pub(crate) fn scan_fits_headers<R>(len: usize, read_at: R) -> Result<Vec<HduSpan>>
+where
+    R: FnMut(usize, &mut [u8]) -> Result<()>,
+{
+    let hdus = walk_headers(len, read_at, |header| {
+        Ok((
+            crate::header::skim_header_blocks(header)?,
+            header_hash(header),
+        ))
+    })?;
+    Ok(hdus
+        .into_iter()
+        .map(|(hdu, header_hash)| HduSpan {
+            info: hdu.info,
+            header_start: hdu.header_start,
+            data_start: hdu.data_start,
+            data_len: hdu.data_len,
+            header_hash,
+        })
+        .collect())
+}
+
+/// A 64-bit hash of a header's bytes, to tell whether it changed, eight
+/// bytes at a time (as `FxHash` mixes them).
+#[cfg(feature = "compat")]
+pub(crate) fn header_hash(header: &[u8]) -> u64 {
+    let mix =
+        |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let words = header.chunks_exact(8);
+    let mut tail = [0u8; 8];
+    tail[..words.remainder().len()].copy_from_slice(words.remainder());
+    let hash = words.fold(header.len() as u64, |hash, word| {
+        mix(hash, u64::from_le_bytes(word.try_into().expect("8 bytes")))
+    });
+    mix(hash, u64::from_le_bytes(tail))
+}
+
+/// Walks the HDUs of a FITS file `len` bytes long, header by header, with
+/// `decode` reading each header's cards (and anything else wanted from its
+/// bytes). Which HDUs a file has, and which headers are errors, are decided
+/// here, from what `decode` gives.
+fn walk_headers<R, D, T>(len: usize, mut read_at: R, mut decode: D) -> Result<Vec<(Hdu, T)>>
+where
+    R: FnMut(usize, &mut [u8]) -> Result<()>,
+    D: FnMut(&[u8]) -> Result<(Vec<Card>, T)>,
 {
     if len < BLOCK_SIZE {
         return Err(Error::UnexpectedEof);
     }
 
-    let mut hdus = Vec::new();
+    let mut hdus: Vec<(Hdu, T)> = Vec::new();
     let mut offset: usize = 0;
     let mut header_data = Vec::new();
 
@@ -503,8 +573,8 @@ where
             return Err(Error::UnexpectedEof);
         }
         let header_len = header_data.len();
-        let cards = match parse_header_blocks(&header_data) {
-            Ok(cards) => cards,
+        let (cards, extra) = match decode(&header_data) {
+            Ok(decoded) => decoded,
             Err(_) if !hdus.is_empty() => break,
             Err(e) => return Err(e),
         };
@@ -533,13 +603,16 @@ where
             return Err(Error::UnexpectedEof);
         }
 
-        hdus.push(Hdu {
-            info,
-            header_start: offset,
-            data_start,
-            data_len,
-            cards,
-        });
+        hdus.push((
+            Hdu {
+                info,
+                header_start: offset,
+                data_start,
+                data_len,
+                cards,
+            },
+            extra,
+        ));
 
         let padded_data = padded_byte_len(data_len);
         offset = data_start + padded_data;
@@ -552,7 +625,7 @@ where
         return Err(Error::InvalidHeader("no valid HDUs found"));
     }
 
-    Ok(FitsData { hdus })
+    Ok(hdus)
 }
 
 #[cfg(test)]
@@ -1121,5 +1194,168 @@ mod tests {
             }
             other => panic!("Expected Primary, got {:?}", other),
         }
+    }
+}
+
+/// The skim's HDUs, offsets, kinds and errors are the full parse's, over the
+/// fits-test-cases corpus and header bytes corrupted in many ways.
+#[cfg(all(test, feature = "compat"))]
+mod skim_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files(&path, out);
+            } else if path.extension().is_some_and(|e| {
+                matches!(
+                    e.to_str(),
+                    Some("fits" | "fit" | "fz" | "metafits" | "uvfits")
+                )
+            }) {
+                out.push(path);
+            }
+        }
+    }
+
+    fn read(data: &[u8]) -> impl FnMut(usize, &mut [u8]) -> Result<()> + '_ {
+        move |offset, buf| {
+            buf.copy_from_slice(&data[offset..offset + buf.len()]);
+            Ok(())
+        }
+    }
+
+    /// Asserts the skim of `data` agrees with its full parse.
+    fn agree(data: &[u8], what: &str) {
+        let full = parse_fits_headers(data.len(), read(data));
+        let skim = scan_fits_headers(data.len(), read(data));
+        match (full, skim) {
+            (Ok(full), Ok(skim)) => {
+                assert_eq!(full.hdus.len(), skim.len(), "{what}: HDU count");
+                for (i, (f, s)) in full.hdus.iter().zip(&skim).enumerate() {
+                    assert_eq!(f.info, s.info, "{what}: HDU {i} info");
+                    assert_eq!(
+                        (f.header_start, f.data_start, f.data_len),
+                        (s.header_start, s.data_start, s.data_len),
+                        "{what}: HDU {i} offsets"
+                    );
+                    assert_eq!(
+                        s.header_hash,
+                        header_hash(&data[s.header_start..s.data_start]),
+                        "{what}: HDU {i} hash"
+                    );
+                }
+            }
+            (Err(f), Err(s)) => assert_eq!(format!("{f:?}"), format!("{s:?}"), "{what}: error"),
+            (f, s) => panic!(
+                "{what}: full parse {:?}, skim {:?}",
+                f.map(|d| d.hdus.len()),
+                s.map(|s| s.len())
+            ),
+        }
+    }
+
+    /// Bytes that change how a card reads.
+    const SPICE: [u8; 14] = [
+        0x00, 0x7f, 0x80, 0xc3, 0xff, b'=', b' ', b'&', b'\'', b'/', b'0', b'9', b'-', b'T',
+    ];
+
+    #[test]
+    fn skim_agrees_with_the_full_parse() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fits-test-cases");
+        let mut paths = Vec::new();
+        files(&root, &mut paths);
+        if paths.is_empty() {
+            eprintln!("Skipping: fits-test-cases not checked out");
+            return;
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) % n.max(1) as u64) as usize
+        };
+        for path in &paths {
+            let data = std::fs::read(path).unwrap();
+            let what = path.display().to_string();
+            agree(&data, &what);
+            let Ok(parsed) = parse_fits(&data) else {
+                continue;
+            };
+            let headers: Vec<(usize, usize)> = parsed
+                .hdus
+                .iter()
+                .take(4)
+                .map(|h| (h.header_start, h.data_start))
+                .collect();
+            for _ in 0..40 {
+                let (start, end) = headers[next(headers.len())];
+                let mut bad = data.clone();
+                let at = start + next(end - start);
+                bad[at] = SPICE[next(SPICE.len())];
+                agree(&bad, &format!("{what} byte {at} = {:#x}", bad[at]));
+            }
+            // A structural card's value replaced, and the file cut short.
+            for (start, end) in &headers {
+                for card in (*start..*end).step_by(80).take(12) {
+                    let mut bad = data.clone();
+                    bad[card + 10..card + 30].copy_from_slice(b"     'X' / & CONTIN ");
+                    agree(&bad, &format!("{what} card at {card} replaced"));
+                }
+                agree(&data[..*end], &format!("{what} cut at {end}"));
+                agree(
+                    &data[..(*end + 1).min(data.len())],
+                    &format!("{what} cut at {end}+1"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skim_reads_continued_structural_strings_and_continue_after_other_cards() {
+        let header = |cards: &[&str]| {
+            let mut bytes = Vec::new();
+            for card in cards {
+                let mut c = card.as_bytes().to_vec();
+                c.resize(80, b' ');
+                bytes.extend(c);
+            }
+            let mut end = b"END".to_vec();
+            end.resize(80, b' ');
+            bytes.extend(end);
+            bytes.resize(BLOCK_SIZE, b' ');
+            bytes
+        };
+        let mut file = header(&[
+            "SIMPLE  =                    T",
+            "BITPIX  =                    8",
+            "NAXIS   =                    0",
+        ]);
+        file.extend(header(&[
+            "XTENSION= 'BINT&'",
+            "CONTINUE  'ABLE'",
+            "BITPIX  =                    8",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    4",
+            "NAXIS2  =                    1",
+            "PCOUNT  =                    0",
+            "GCOUNT  =                    1",
+            "LONG    = 'a&'",
+            "CONTINUE  'b'",
+            "TFIELDS =                    0",
+        ]));
+        file.extend([0u8; BLOCK_SIZE]);
+        agree(&file, "continued XTENSION");
+        let skim = scan_fits_headers(file.len(), read(&file)).unwrap();
+        assert!(matches!(
+            skim[1].info,
+            HduInfo::BinaryTable { naxis1: 4, .. }
+        ));
     }
 }

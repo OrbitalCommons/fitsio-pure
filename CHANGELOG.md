@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **compat: reopening a many-HDU file is about 10x faster: 67 µs instead of 677 µs per open and HDU move on a 121-HDU MWAX-shaped file, against 375 µs for cfitsio.** mwalib reopens its file for every (timestep, coarse channel) read. Each `FitsFile::open` used to parse every header in full, which meant 121 headers and their cards for every 9 MB read.
+  - **Skim on open:** `FitsFile::open` now only skims the headers, to find where each HDU lies. Every card is still checked, but only the cards giving an HDU's kind, shape and length are decoded, without their comments. A header's other cards are parsed when its HDU is first used.
+  - **Index cache:** what each walk finds is kept for the process, for the last 256 files opened. A file is identified by its device, inode, length and modification time, so reopening an unchanged file reads only the headers of the HDUs it uses. Each of those headers is checked against a hash of the header that was walked. A file whose header has changed is walked again.
+  - **`FITSIO_PURE_HDU_INDEX_CACHE`:** set this environment variable to keep another number of files, or to `0` to turn the cache off.
+  - **`hdu`:** `FitsFile::hdu` by index reads just that HDU's header. By name, it reads headers in order only until one matches.
+  - **Behaviour unchanged:** which files open, their errors and status codes, HDU counts and HDU contents are as before. This was checked against the full parse over the fits-test-cases corpus and 3,761 corrupted and truncated variants of it.
+
+  | 60 reads of a 9.2 MB `BITPIX = -32` HDU, `/dev/shm` | open + HDU | syscalls |
+  |---|---|---|
+  | 121-HDU file, 0.31.1 | 677 µs | 7,685 |
+  | 121-HDU file, now | 67 µs | 607 |
+  | 121-HDU file, now, cache off | about 700 µs | 7,748 |
+  | 121-HDU file, cfitsio | 375 µs | 10,861 |
+  | 1-HDU control, 0.31.1 / now / cfitsio | 48 / 48 / 89 µs | 544 / 488 / 1,419 |
+
+  The reads themselves are unchanged, at 2.7 ms each.
+
+### Added
+
+- `reopen-benchmark` in `fits-benchmark`: mwalib's open-per-read loop over a synthetic 121-HDU MWAX-shaped file and a 1-HDU control, timing open plus HDU move and the read separately, for fitsio-pure and, with `--features cfitsio`, cfitsio.
+
 ## 0.31.1
 
 A patch release: with the `parallel` feature, streaming physical reads of tile-compressed images no longer take about twice as long as reading the file into memory first.
