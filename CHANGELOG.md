@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **compat: reopening a file rewritten at the same length no longer fails with "the header of HDU n changed on disk after the file was opened", or counts its HDUs wrong.** 0.31.2 cached where each file's HDUs lie, keyed by its device, inode, length and modification time. A file rewritten within one tick of the filesystem's clock (a millisecond on ext4, a second on some filesystems) could keep that key, including after fitsio-pure's own edit and save, or when a removed file's inode was reused. The stale index was then checked only against the first HDU read. A later HDU that differed failed as if it had changed after the open, and `num_hdus` gave the old count. On ext4, rewriting a file and reopening it 1,000 times failed 282 to 861 times, depending on how it was rewritten, and counted alternating 2- and 3-HDU files wrong 465 times.
+  - **Settled files only:** only files last modified at least 2 seconds ago are cached. Any later change to one shows in its modification time.
+  - **Walked again on mismatch:** an HDU whose header doesn't match the cached index, or that the index lacks, makes `FitsFile` walk the file again and use the new walk. A changed header now fails only for a file walked since it was opened.
+  - **Counts from a walk:** `num_hdus`, `iter` and `parsed` walk the file again when its HDUs came from the cache, as the count rests on every header.
+  - **Saves drop the file:** a compat save drops the file from the cache, before and after writing it.
+  - Reopening an unchanged 121-HDU file still takes 67 µs.
+
 ## 0.31.2
 
 A patch release: compat `FitsFile::open` no longer parses every header in full, and reopening a file reuses its HDU index, so reopening a many-HDU file per read is about 10x faster.

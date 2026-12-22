@@ -5,15 +5,24 @@
 //! channel, would walk the same headers again each time. So each walk is
 //! kept, keyed by the file's identity, and later opens of the same file
 //! reuse it. A file's identity is its device, inode, length and modification
-//! time. A reused walk is checked against the file before use: the header of
-//! the first HDU read must hash as it did when the file was walked, or the
-//! file is walked again.
+//! time.
+//!
+//! A file rewritten within one tick of its filesystem's clock (a millisecond
+//! on ext4, a second on some others) can keep its identity, so only files
+//! last modified at least [`SETTLED`] ago are cached: any later change to one
+//! shows in its modification time. A reused walk is still checked against
+//! the file as it is used: each HDU's header must hash as it did when the
+//! file was walked, and the file is walked again if one doesn't, or if
+//! something needs all its HDUs. Files fitsio-pure writes are dropped from
+//! the cache.
 //!
 //! The cache holds the most recently opened 256 files. The
 //! `FITSIO_PURE_HDU_INDEX_CACHE` environment variable, read once, sets
 //! another count; `0` turns the cache off.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use crate::hdu::HduSpan;
 
@@ -51,7 +60,24 @@ impl FileKey {
             None
         }
     }
+
+    /// Whether the file was last modified at least [`SETTLED`] ago.
+    fn settled(&self) -> bool {
+        let (Ok(secs), Ok(nanos)) = (u64::try_from(self.mtime), u32::try_from(self.mtime_nsec))
+        else {
+            return false;
+        };
+        let modified = std::time::UNIX_EPOCH.checked_add(Duration::new(secs, nanos));
+        modified.is_some_and(|modified| {
+            SystemTime::now()
+                .duration_since(modified)
+                .is_ok_and(|age| age >= SETTLED)
+        })
+    }
 }
+
+/// How long ago a file must have been modified to be cached.
+pub(crate) const SETTLED: Duration = Duration::from_secs(2);
 
 const DEFAULT_FILES: usize = 256;
 
@@ -73,7 +99,7 @@ fn entries() -> std::sync::MutexGuard<'static, Vec<(FileKey, Index)>> {
 
 /// The cached index of the file `key` identifies, if any.
 pub(crate) fn get(key: FileKey) -> Option<Index> {
-    if capacity() == 0 {
+    if capacity() == 0 || !key.settled() {
         return None;
     }
     let mut entries = entries();
@@ -84,8 +110,9 @@ pub(crate) fn get(key: FileKey) -> Option<Index> {
     Some(index)
 }
 
-/// Caches `index` for the file `key` identifies, dropping the least recently
-/// used file if the cache is full.
+/// Caches `index` for the file `key` identifies, if it was modified at least
+/// [`SETTLED`] ago, dropping the least recently used file if the cache is
+/// full. Any index cached before for `key` is dropped either way.
 pub(crate) fn insert(key: FileKey, index: Index) {
     let capacity = capacity();
     if capacity == 0 {
@@ -93,13 +120,18 @@ pub(crate) fn insert(key: FileKey, index: Index) {
     }
     let mut entries = entries();
     entries.retain(|(k, _)| *k != key);
+    if !key.settled() {
+        return;
+    }
     if entries.len() >= capacity {
         entries.remove(0);
     }
     entries.push((key, index));
 }
 
-/// Drops the file `key` identifies from the cache.
-pub(crate) fn remove(key: FileKey) {
-    entries().retain(|(k, _)| *k != key);
+/// Drops the file at `path`, as it is now, from the cache.
+pub(crate) fn forget(path: &Path) {
+    if let Some(key) = std::fs::metadata(path).ok().as_ref().and_then(FileKey::of) {
+        entries().retain(|(k, _)| *k != key);
+    }
 }
