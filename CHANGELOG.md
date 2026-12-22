@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.31.3
+
+A patch release fixing 0.31.2's cache of where each file's HDUs lie: a file rewritten at the same length could reopen with a false "changed on disk" error or the wrong HDU count. 0.31.2 is yanked.
+
+- **cargo-semver-checks against 0.31.2** (`--all-features`, patch release): 229 checks, all pass.
+- **Checks against this release:**
+  - FastFitsCutter, soar-video, Transit-Detector, serialimage, refimage and AstroBurst pass against it unchanged.
+  - rustafits builds, and its tests pass but for its existing timing test.
+  - The probe that found the regression, 1,000 rewrites and reopens per way of rewriting, gives no errors or wrong counts on ext4 or tmpfs.
 
 ### Fixed
 
