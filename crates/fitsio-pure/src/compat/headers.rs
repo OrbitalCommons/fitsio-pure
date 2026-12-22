@@ -318,7 +318,12 @@ fn write_key_to_file(
                 }
             }
         }
-    } else if let Some(card) = cards.iter_mut().find(|c| c.keyword_str() == name) {
+    } else if let Some(card) = cards
+        .iter_mut()
+        .find(|c| c.keyword_str() == name)
+        // As cfitsio does, a HISTORY or COMMENT key is always a new card.
+        .filter(|_| !matches!(name.as_str(), "HISTORY" | "COMMENT"))
+    {
         card.value = Some(value);
         if let Some(comment) = comment {
             card.comment = Some(comment.to_string());
@@ -531,6 +536,58 @@ impl<T: WritesKey + ?Sized> WritesKey for &T {
 mod tests {
     use super::*;
     use crate::compat::fitsfile::FitsFile;
+
+    /// `write_key` with `HISTORY` or `COMMENT` adds a card each time, as
+    /// cfitsio's `ffpky` does, to a new file and to one opened for editing,
+    /// while other keys are updated in place.
+    #[test]
+    fn history_and_comment_keys_add_a_card_each_time() {
+        for edit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("commentary.fits");
+            let mut f = FitsFile::create(&path).open().unwrap();
+            if edit {
+                drop(f);
+                f = FitsFile::edit(&path).unwrap();
+            }
+            let hdu = f.primary_hdu().unwrap();
+            hdu.write_key(&mut f, "HISTORY", "first history").unwrap();
+            hdu.write_key(&mut f, "HISTORY", "second history".to_string())
+                .unwrap();
+            hdu.write_key(&mut f, "COMMENT", "first comment").unwrap();
+            hdu.write_key(&mut f, "history", ("third history", "why"))
+                .unwrap();
+            hdu.write_key(&mut f, "COMMENT", "second comment").unwrap();
+            hdu.write_key(&mut f, "OBJECT", "M31").unwrap();
+            hdu.write_key(&mut f, "OBJECT", "M33").unwrap();
+            drop(f);
+
+            let bytes = std::fs::read(&path).unwrap();
+            let written: Vec<(String, String)> = bytes[..crate::BLOCK_SIZE]
+                .chunks(80)
+                .map(|card| String::from_utf8_lossy(card).into_owned())
+                .filter(|card| card.contains(" = '") || card.starts_with("OBJECT"))
+                .map(|card| (card[..8].trim_end().to_string(), card[10..].to_string()))
+                .collect();
+            let expected = [
+                ("HISTORY", "first history"),
+                ("HISTORY", "second history"),
+                ("COMMENT", "first comment"),
+                ("HISTORY", "third history"),
+                ("COMMENT", "second comment"),
+                ("OBJECT", "M33"),
+            ];
+            assert_eq!(written.len(), expected.len(), "edit {edit}: {written:#?}");
+            for ((keyword, text), (want_keyword, want_text)) in written.iter().zip(expected) {
+                assert_eq!(keyword, want_keyword, "edit {edit}: {written:#?}");
+                assert!(
+                    text.starts_with(&format!("'{want_text}")),
+                    "edit {edit}: {written:#?}"
+                );
+            }
+            assert!(written[3].1.contains("/ why"), "{written:#?}");
+        }
+    }
 
     #[test]
     fn read_write_integer_key() {
