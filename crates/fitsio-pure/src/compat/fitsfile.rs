@@ -63,12 +63,15 @@ enum Storage {
         file: DiskFile,
         len: usize,
         loaded: OnceLock<Vec<u8>>,
-        /// Where the HDUs lie, once known for this file.
+        /// Where the HDUs lie, found by walking the headers since the file
+        /// was opened.
         headers: OnceLock<DiskHeaders>,
         /// The file's identity, for the process-wide [`hdu_index`] cache.
         key: Option<FileKey>,
-        /// An index of the file from that cache, not yet checked against it.
-        cached: Option<Index>,
+        /// Where the HDUs lay when the file was last walked, from that cache,
+        /// used until the file is walked again. Each HDU's header is checked
+        /// against the file when the HDU is first used.
+        cached: Option<DiskHeaders>,
     },
 }
 
@@ -164,10 +167,12 @@ impl DescribesHdu for &str {
 
     /// Reads headers in order, up to the first with the name.
     fn index_in(&self, file: &FitsFile) -> Result<usize> {
-        for index in 0..file.num_hdus()? {
-            if has_name(file.hdu_at(index)?, self) {
+        let mut index = 0;
+        while let Some(hdu) = file.hdu_if_any(index)? {
+            if has_name(hdu, self) {
                 return Ok(index);
             }
+            index += 1;
         }
         Err(Error::status(sys::BAD_HDU_NUM))
     }
@@ -198,7 +203,9 @@ impl FitsFile {
     /// Where a file's HDUs lie is kept for the process, so reopening a file
     /// that hasn't changed (the same device, inode, length and modification
     /// time) reads only the headers of the HDUs it uses, each checked against
-    /// what was kept. The last 256 files opened are kept; the
+    /// what was kept; the file is walked again if one has changed. Only files
+    /// last modified at least two seconds ago are kept, as a file rewritten
+    /// sooner can keep its modification time. The last 256 files are kept; the
     /// `FITSIO_PURE_HDU_INDEX_CACHE` environment variable sets another count,
     /// and `0` turns this off.
     ///
@@ -226,7 +233,7 @@ impl FitsFile {
                 len,
                 loaded: OnceLock::new(),
                 headers: OnceLock::new(),
-                cached: key.and_then(hdu_index::get),
+                cached: key.and_then(hdu_index::get).map(DiskHeaders::new),
                 key,
             }
         };
@@ -252,12 +259,8 @@ impl FitsFile {
         }
         match &file.storage {
             // A cached index is checked when an HDU is first used.
-            Storage::Disk {
-                headers,
-                cached: None,
-                ..
-            } => {
-                let _ = headers.set(DiskHeaders::new(file.scan()?));
+            Storage::Disk { cached: None, .. } => {
+                file.walked()?;
             }
             Storage::Disk { .. } => {}
             Storage::Memory(_) => {
@@ -267,12 +270,23 @@ impl FitsFile {
         Ok(file)
     }
 
-    /// Walks the headers of a file on disk, skimming each, and caches where
-    /// its HDUs lie for later opens. Fails as parsing the headers would.
-    fn scan(&self) -> Result<Index> {
-        let Storage::Disk { file, len, key, .. } = &self.storage else {
-            unreachable!("only files on disk are scanned")
+    /// The HDUs of a file on disk, from walking its headers, skimming each,
+    /// once since it was opened. The walk is cached for later opens. Fails
+    /// as parsing the headers would.
+    fn walked(&self) -> Result<&DiskHeaders> {
+        let Storage::Disk {
+            file,
+            len,
+            headers,
+            key,
+            ..
+        } = &self.storage
+        else {
+            unreachable!("only files on disk are walked")
         };
+        if let Some(found) = headers.get() {
+            return Ok(found);
+        }
         // Each header block is read on its own, not with the rest of its
         // cache block: a file reopened for every read of one of many HDUs
         // would otherwise read 64 KiB per header to see 2880 bytes.
@@ -282,79 +296,27 @@ impl FitsFile {
         if let Some(key) = key {
             hdu_index::insert(*key, spans.clone());
         }
-        Ok(spans)
-    }
-
-    /// The HDUs of a file on disk. An index from the cache is checked first,
-    /// against the header of HDU `target` (or the primary's, if there is no
-    /// such HDU), and the file is walked again if that header has changed.
-    /// The bytes of the checked header are returned with the HDUs if it was
-    /// `target`'s.
-    fn disk_headers(&self, target: usize) -> Result<(&DiskHeaders, Option<Vec<u8>>)> {
-        let Storage::Disk {
-            headers,
-            cached,
-            key,
-            ..
-        } = &self.storage
-        else {
-            unreachable!("only files on disk have disk headers")
-        };
-        if let Some(found) = headers.get() {
-            return Ok((found, None));
-        }
-        let mut checked = None;
-        let spans = match cached {
-            Some(index) => {
-                let at = if target < index.len() { target } else { 0 };
-                let bytes = self.header_bytes(&index[at])?;
-                if crate::hdu::header_hash(&bytes) == index[at].header_hash {
-                    checked = (at == target).then_some(bytes);
-                    index.clone()
-                } else {
-                    if let Some(key) = key {
-                        hdu_index::remove(*key);
-                    }
-                    self.scan()?
-                }
-            }
-            None => self.scan()?,
-        };
         // A concurrent caller may have set them first; either is the file's.
         let _ = headers.set(DiskHeaders::new(spans));
-        let found = headers.get().expect("set immediately above");
-        Ok((found, checked))
+        Ok(headers.get().expect("set immediately above"))
     }
 
-    /// The bytes of the header `span` describes.
-    fn header_bytes(&self, span: &crate::hdu::HduSpan) -> Result<Vec<u8>> {
-        let mut bytes = vec![0u8; span.data_start - span.header_start];
-        self.read_sparse_at(span.header_start, &mut bytes)?;
-        Ok(bytes)
-    }
-
-    /// HDU `index` with its header parsed, or `END_OF_FILE` if the file has
-    /// no such HDU. From disk, only this HDU's header is read and parsed.
-    pub(crate) fn hdu_at(&self, index: usize) -> Result<&crate::hdu::Hdu> {
-        let end = || Error::status(sys::END_OF_FILE);
-        if !matches!(self.storage, Storage::Disk { .. }) {
-            return self.parsed()?.get(index).ok_or_else(end);
-        }
-        let (headers, checked) = self.disk_headers(index)?;
-        let span = headers.spans.get(index).ok_or_else(end)?;
+    /// HDU `index` of `headers` with its header parsed, if the header on
+    /// disk is the one `headers` was found with.
+    fn parsed_hdu<'a>(
+        &self,
+        headers: &'a DiskHeaders,
+        index: usize,
+    ) -> Result<Option<&'a crate::hdu::Hdu>> {
         let slot = &headers.hdus[index];
         if let Some(hdu) = slot.get() {
-            return Ok(hdu);
+            return Ok(Some(hdu));
         }
-        let bytes = match checked {
-            Some(bytes) => bytes,
-            None => self.header_bytes(span)?,
-        };
+        let span = &headers.spans[index];
+        let mut bytes = vec![0u8; span.data_start - span.header_start];
+        self.read_sparse_at(span.header_start, &mut bytes)?;
         if crate::hdu::header_hash(&bytes) != span.header_hash {
-            return Err(Error::Message(format!(
-                "{}: the header of HDU {index} changed on disk after the file was opened",
-                self.filename.display()
-            )));
+            return Ok(None);
         }
         let hdu = crate::hdu::Hdu {
             info: span.info.clone(),
@@ -365,7 +327,44 @@ impl FitsFile {
         };
         // A concurrent caller may have parsed it first; either parse is equal.
         let _ = slot.set(hdu);
-        Ok(slot.get().expect("set immediately above"))
+        Ok(Some(slot.get().expect("set immediately above")))
+    }
+
+    /// HDU `index` with its header parsed, or `None` if the file has no such
+    /// HDU. From disk, only this HDU's header is read and parsed, unless it
+    /// doesn't match the cached walk being used, or the cached walk has no
+    /// such HDU: then the file is walked again.
+    pub(crate) fn hdu_if_any(&self, index: usize) -> Result<Option<&crate::hdu::Hdu>> {
+        let Storage::Disk {
+            headers, cached, ..
+        } = &self.storage
+        else {
+            return Ok(self.parsed()?.get(index));
+        };
+        if let (None, Some(cached)) = (headers.get(), cached) {
+            if index < cached.spans.len() {
+                if let Some(hdu) = self.parsed_hdu(cached, index)? {
+                    return Ok(Some(hdu));
+                }
+            }
+        }
+        let walked = self.walked()?;
+        if index >= walked.spans.len() {
+            return Ok(None);
+        }
+        self.parsed_hdu(walked, index)?.map(Some).ok_or_else(|| {
+            Error::Message(format!(
+                "{}: the header of HDU {index} changed on disk after the file was opened",
+                self.filename.display()
+            ))
+        })
+    }
+
+    /// HDU `index` with its header parsed, or `END_OF_FILE` if the file has
+    /// no such HDU, as [`FitsFile::hdu_if_any`] finds it.
+    pub(crate) fn hdu_at(&self, index: usize) -> Result<&crate::hdu::Hdu> {
+        self.hdu_if_any(index)?
+            .ok_or_else(|| Error::status(sys::END_OF_FILE))
     }
 
     /// Open an existing FITS file for editing.
@@ -455,7 +454,7 @@ impl FitsFile {
         let parsed = match &self.storage {
             Storage::Memory(data) => crate::hdu::parse_fits(data)?,
             Storage::Disk { .. } => {
-                let count = self.disk_headers(0)?.0.spans.len();
+                let count = self.walked()?.spans.len();
                 crate::hdu::FitsData {
                     hdus: (0..count)
                         .map(|i| self.hdu_at(i).cloned())
@@ -526,9 +525,12 @@ impl FitsFile {
     }
 
     /// Return the number of HDUs in this file.
+    ///
+    /// A file on disk whose HDUs were found from the process's cache is
+    /// walked again for this, as the count rests on every header.
     pub fn num_hdus(&self) -> Result<usize> {
         match &self.storage {
-            Storage::Disk { .. } => Ok(self.disk_headers(0)?.0.spans.len()),
+            Storage::Disk { .. } => Ok(self.walked()?.spans.len()),
             Storage::Memory(_) => Ok(self.parsed()?.len()),
         }
     }
@@ -814,7 +816,11 @@ impl FitsFile {
             && !self.in_memory
             && self.dirty.load(Ordering::Relaxed)
         {
+            // Opens of the file before and after this save mustn't find
+            // where its HDUs lay in the process's cache.
+            hdu_index::forget(&self.filename);
             write_atomic_with(&self.filename, &self.saved_bytes()?, self.durability)?;
+            hdu_index::forget(&self.filename);
             self.dirty.store(false, Ordering::Relaxed);
         }
         Ok(())
@@ -1834,9 +1840,16 @@ mod tests {
         let path = dir.path().join("two.fits");
         let (a, b) = two_image_file(&path);
 
+        // A file modified just now isn't cached.
         let f = FitsFile::open(&path).unwrap();
         assert!(matches!(f.storage, Storage::Disk { cached: None, .. }));
         drop(f);
+        let f = FitsFile::open(&path).unwrap();
+        assert!(matches!(f.storage, Storage::Disk { cached: None, .. }));
+        drop(f);
+
+        set_modified(&path, an_hour_ago());
+        drop(FitsFile::open(&path).unwrap());
         let f = FitsFile::open(&path).unwrap();
         assert!(matches!(
             f.storage,
@@ -1847,7 +1860,6 @@ mod tests {
         ));
         assert_eq!(shape(&f, 1), [5, 7]);
         assert_eq!(f.hdu("B").unwrap().read_image::<Vec<u16>>(&f).unwrap(), b);
-        assert_eq!(f.num_hdus().unwrap(), 3);
         drop(f);
 
         // Swap image A's axes in place, keeping the file's length, inode and
@@ -1879,6 +1891,8 @@ mod tests {
                 ..
             }
         ));
+        // By name, the primary HDU matches what was cached and A doesn't.
+        assert_eq!(f.hdu("A").unwrap().number, 1);
         assert_eq!(shape(&f, 1), [7, 5]);
         let pixels = f.hdu(1).unwrap().read_image::<Vec<u16>>(&f).unwrap();
         assert_eq!(pixels, a);
@@ -1886,6 +1900,213 @@ mod tests {
         // The file was walked again, and that walk is the one cached now.
         let f = FitsFile::open(&path).unwrap();
         assert_eq!(shape(&f, 1), [7, 5]);
+    }
+
+    fn an_hour_ago() -> std::time::SystemTime {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(now.as_secs() - 3600)
+    }
+
+    fn set_modified(path: &Path, when: std::time::SystemTime) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(when).unwrap();
+    }
+
+    /// An empty primary HDU then, for 2 `hdus`, a 10x10 16-bit image `SCI`
+    /// with `SEQ = seq`, or, for 3, two images without data, of the same
+    /// total length.
+    fn seq_file(seq: i64, hdus: usize) -> Vec<u8> {
+        let header = |cards: &[String]| {
+            let mut bytes: Vec<u8> = cards
+                .iter()
+                .chain([&"END".to_string()])
+                .flat_map(|card| format!("{card:<80}").into_bytes())
+                .collect();
+            bytes.resize(bytes.len().next_multiple_of(2880), b' ');
+            bytes
+        };
+        let card = |name: &str, value: &str| format!("{name:<8}= {value:>20}");
+        let image = |data: bool| {
+            let mut cards = vec!["XTENSION= 'IMAGE   '".to_string(), card("BITPIX", "16")];
+            match data {
+                true => cards.extend([
+                    card("NAXIS", "2"),
+                    card("NAXIS1", "10"),
+                    card("NAXIS2", "10"),
+                ]),
+                false => cards.push(card("NAXIS", "0")),
+            }
+            cards.extend([
+                card("PCOUNT", "0"),
+                card("GCOUNT", "1"),
+                "EXTNAME = 'SCI     '".to_string(),
+                card("SEQ", &seq.to_string()),
+            ]);
+            let mut bytes = header(&cards);
+            if data {
+                bytes.extend([0u8; 2880]);
+            }
+            bytes
+        };
+        let mut bytes = header(&[
+            card("SIMPLE", "T"),
+            card("BITPIX", "8"),
+            card("NAXIS", "0"),
+            card("EXTEND", "T"),
+        ]);
+        match hdus {
+            2 => bytes.extend(image(true)),
+            _ => (0..2).for_each(|_| bytes.extend(image(false))),
+        }
+        bytes
+    }
+
+    /// How a file is rewritten with new contents of the same length.
+    #[derive(Debug, Clone, Copy)]
+    enum Rewrite {
+        InPlace,
+        RemoveAndWrite,
+        RenameOver,
+        Edit,
+    }
+
+    /// What modification time a rewritten file is left with.
+    #[derive(Debug, Clone, Copy)]
+    enum Modified {
+        /// Whatever the filesystem gives it.
+        Now,
+        /// Now, to the whole second, as filesystems that keep whole seconds
+        /// give it.
+        WholeSecond,
+        /// The same time, an hour ago, every time, as if the file's
+        /// modification time were kept from elsewhere.
+        Fixed,
+    }
+
+    fn rewrite(
+        path: &Path,
+        how: Rewrite,
+        modified: Modified,
+        fixed: std::time::SystemTime,
+        seq: i64,
+        hdus: usize,
+    ) {
+        let bytes = seq_file(seq, hdus);
+        match how {
+            Rewrite::InPlace => std::fs::write(path, &bytes).unwrap(),
+            Rewrite::RemoveAndWrite => {
+                std::fs::remove_file(path).unwrap();
+                std::fs::write(path, &bytes).unwrap();
+            }
+            Rewrite::RenameOver => {
+                let temp = path.with_extension("tmp");
+                std::fs::write(&temp, &bytes).unwrap();
+                std::fs::rename(&temp, path).unwrap();
+            }
+            Rewrite::Edit => {
+                let mut f = FitsFile::edit(path).unwrap();
+                let hdu = f.hdu("SCI").unwrap();
+                hdu.write_key(&mut f, "SEQ", seq).unwrap();
+            }
+        }
+        match modified {
+            Modified::Now => {}
+            Modified::WholeSecond => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap();
+                set_modified(
+                    path,
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(now.as_secs()),
+                );
+            }
+            Modified::Fixed => set_modified(path, fixed),
+        }
+    }
+
+    const MODIFIED: [Modified; 3] = [Modified::Now, Modified::WholeSecond, Modified::Fixed];
+
+    /// A file rewritten with the same length, and maybe the same inode and
+    /// modification time, reads as rewritten when reopened, however it was
+    /// rewritten and whichever HDU is read first.
+    #[test]
+    fn reopening_a_rewritten_file_reads_the_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixed = an_hour_ago();
+        for how in [
+            Rewrite::InPlace,
+            Rewrite::RemoveAndWrite,
+            Rewrite::RenameOver,
+            Rewrite::Edit,
+        ] {
+            for modified in MODIFIED {
+                for by_name in [true, false] {
+                    let path = dir
+                        .path()
+                        .join(format!("{how:?}-{modified:?}-{by_name}.fits"));
+                    std::fs::write(&path, seq_file(0, 2)).unwrap();
+                    for seq in 1..=20 {
+                        rewrite(&path, how, modified, fixed, seq, 2);
+                        let read = || {
+                            let f = FitsFile::open(&path)?;
+                            let hdu = match by_name {
+                                true => f.hdu("SCI")?,
+                                false => f.hdu(1)?,
+                            };
+                            hdu.read_key::<i64>(&f, "SEQ")
+                        };
+                        let what = format!("{how:?}, {modified:?}, by name {by_name}, SEQ {seq}");
+                        assert_eq!(read().expect(&what), seq, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A file rewritten with another number of HDUs at the same length is
+    /// counted anew when reopened, and its HDUs found by name.
+    #[test]
+    fn reopening_a_rewritten_file_counts_its_hdus_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixed = an_hour_ago();
+        assert_eq!(seq_file(0, 2).len(), seq_file(0, 3).len());
+        for modified in MODIFIED {
+            let path = dir.path().join(format!("{modified:?}.fits"));
+            std::fs::write(&path, seq_file(0, 3)).unwrap();
+            for round in 0..20 {
+                let hdus = 2 + round % 2;
+                rewrite(&path, Rewrite::InPlace, modified, fixed, 0, hdus);
+                let f = FitsFile::open(&path).unwrap();
+                assert_eq!(f.num_hdus().unwrap(), hdus, "{modified:?}, round {round}");
+                let f = FitsFile::open(&path).unwrap();
+                assert_eq!(
+                    f.hdu("SCI").unwrap().number,
+                    1,
+                    "{modified:?}, round {round}"
+                );
+                assert_eq!(f.iter().count(), hdus, "{modified:?}, round {round}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_file_drops_it_from_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.fits");
+        std::fs::write(&path, seq_file(1, 2)).unwrap();
+        set_modified(&path, an_hour_ago());
+        drop(FitsFile::open(&path).unwrap());
+        let key = FileKey::of(&std::fs::metadata(&path).unwrap()).unwrap();
+        assert!(hdu_index::get(key).is_some());
+
+        let mut f = FitsFile::edit(&path).unwrap();
+        let hdu = f.hdu("SCI").unwrap();
+        hdu.write_key(&mut f, "SEQ", 2).unwrap();
+        f.flush().unwrap();
+        assert!(hdu_index::get(key).is_none());
     }
 
     #[test]
