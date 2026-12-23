@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **compat: `write_key` with `HISTORY` or `COMMENT` adds a card each time, as `fitsio` does through cfitsio, instead of overwriting the last one.** A second commentary write to an HDU, even on a newly created file, replaced the first card's value and kept the old text as a comment, so `HISTORY` records were lost. A `COMMENT` write also overwrote the standard "FITS (Flexible Image Transport System)" comment of a new file. Other keys are still updated in place. The cards written now match `fitsio` 0.21.9 with cfitsio byte for byte, on new files and on files opened for editing.
+
 ## 0.31.3
 
 A patch release fixing 0.31.2's cache of where each file's HDUs lie: a file rewritten at the same length could reopen with a false "changed on disk" error or the wrong HDU count. 0.31.2 is yanked.
