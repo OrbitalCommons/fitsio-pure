@@ -213,6 +213,16 @@ fn compute_byte_width(repeat: usize, col_type: &BinaryColumnType) -> usize {
     }
 }
 
+/// [`compute_byte_width`] for a caller's `repeat`, `None` if it overflows.
+fn checked_byte_width(repeat: usize, col_type: &BinaryColumnType) -> Option<usize> {
+    match col_type {
+        BinaryColumnType::Bit => Some(repeat.div_ceil(8)),
+        BinaryColumnType::VarArrayP(_) => repeat.checked_mul(8),
+        BinaryColumnType::VarArrayQ(_) => repeat.checked_mul(16),
+        _ => repeat.checked_mul(binary_type_byte_size(col_type)),
+    }
+}
+
 fn make_keyword(name: &str) -> [u8; 8] {
     let mut k = [b' '; 8];
     let bytes = name.as_bytes();
@@ -405,6 +415,7 @@ pub fn read_binary_column_range(
 /// The variant must match the column's type: `Float` for `E`, `Double` for
 /// `D`, and so on, as in [`BinaryColumnData`]. It holds `repeat` values a row.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum BinaryColumnBuffer<'a> {
     /// Logical (L) column: `T` reads as `true`, anything else as `false`.
     Logical(&'a mut [bool]),
@@ -522,6 +533,10 @@ impl BinaryColumnBuffer<'_> {
 /// or whose `byte_width` disagrees with `repeat` and the type are
 /// [`Error::InvalidValue`]; nothing is written then.
 ///
+/// Only the requested rows need to be present in `fits_data`:
+/// [`read_binary_column_range`] rejects a table that ends early, but here only
+/// a requested row past the end of the data is [`Error::UnexpectedEof`].
+///
 /// ```
 /// use fitsio_pure::bintable::{
 ///     parse_binary_table_columns, read_binary_columns_into, serialize_binary_table_hdu,
@@ -586,7 +601,11 @@ pub fn read_binary_columns_into(
     let width = columns
         .iter()
         .try_fold(0usize, |sum, c| sum.checked_add(c.byte_width));
-    if columns.len() != tfields || width.is_none_or(|w| w > naxis1) {
+    // A wrong width on any column would shift the offsets of those after it.
+    let widths_agree = columns
+        .iter()
+        .all(|c| checked_byte_width(c.repeat, &c.col_type) == Some(c.byte_width));
+    if columns.len() != tfields || width.is_none_or(|w| w > naxis1) || !widths_agree {
         return Err(Error::InvalidValue);
     }
     let end_row = start_row.checked_add(num_rows).ok_or(Error::InvalidValue)?;
@@ -598,11 +617,7 @@ pub fn read_binary_columns_into(
     let mut cells = Vec::with_capacity(reads.len());
     for (col_index, buffer) in reads.iter() {
         let col = columns.get(*col_index).ok_or(Error::InvalidValue)?;
-        let cell_width = col.repeat.checked_mul(binary_type_byte_size(&col.col_type));
-        if !buffer.matches(col.col_type)
-            || Some(buffer.len()) != num_rows.checked_mul(col.repeat)
-            || cell_width != Some(col.byte_width)
-        {
+        if !buffer.matches(col.col_type) || Some(buffer.len()) != num_rows.checked_mul(col.repeat) {
             return Err(Error::InvalidValue);
         }
         // The widths sum to at most NAXIS1, checked above.
@@ -3421,6 +3436,25 @@ mod tests {
                 Err(Error::InvalidValue)
             ));
         }
+        // A wrong width on a column that is not read would shift the others.
+        let mut owned_d = [(2, Owned::Double(vec![9.0; 2]))];
+        for (index, repeat, byte_width) in [
+            (0, 1, 0),            // 1E
+            (1, 8, 4),            // 8A
+            (4, 3, 2),            // 3X
+            (12, 1, 4),           // 1PJ
+            (12, usize::MAX, 8),  // overflowing descriptor width
+            (11, usize::MAX, 16), // overflowing 1M width
+        ] {
+            let mut bad = columns.clone();
+            bad[index].repeat = repeat;
+            bad[index].byte_width = byte_width;
+            assert!(matches!(
+                read_into(&fits, &hdu, &bad, 0, 2, &mut owned_d),
+                Err(Error::InvalidValue)
+            ));
+            assert_eq!(owned_d[0].1, Owned::Double(vec![9.0; 2]));
+        }
         let mut bad = columns.clone();
         bad[7].repeat = 4; // a 1B column claiming four bytes a row
         let mut bytes = [(7, Owned::Byte(vec![7; 8]))];
@@ -3450,6 +3484,21 @@ mod tests {
                 2,
                 &mut owned
             ),
+            Err(Error::UnexpectedEof)
+        ));
+    }
+
+    #[test]
+    fn read_columns_into_needs_only_the_requested_rows() {
+        let (fits, hdu, columns) = mixed_table();
+        let naxis1: usize = columns.iter().map(|c| c.byte_width).sum();
+        let two_rows = &fits[..hdu.data_start + 2 * naxis1];
+        let mut owned = [(0, Owned::Float(vec![0.0; 2]))];
+        read_into(two_rows, &hdu, &columns, 0, 2, &mut owned).unwrap();
+        let want = read_binary_column_range(&fits, &hdu, 0, 0, 2).unwrap();
+        assert!(owned[0].1.same_as(&want));
+        assert!(matches!(
+            read_into(two_rows, &hdu, &columns, 1, 2, &mut owned),
             Err(Error::UnexpectedEof)
         ));
     }
