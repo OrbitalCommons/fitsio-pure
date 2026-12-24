@@ -154,15 +154,26 @@ fn ascii_table_file() -> Vec<u8> {
         .and_then(|f| f.into_bytes())
         .unwrap();
     bytes.extend(serialize_ascii_table_hdu(&[column], &[ids]).unwrap());
+    let data_end = data_end(&bytes);
+    bytes[data_end..].fill(b' ');
     bytes
 }
 
+/// Where the data of the last HDU ends, short of its padding.
+fn data_end(bytes: &[u8]) -> usize {
+    let last = fitsio_pure::hdu::parse_fits(bytes).unwrap().hdus.pop();
+    last.map(|last| last.data_start + last.data_len).unwrap()
+}
+
 /// An HDU added after an image, a binary table or an ASCII table without its
-/// block padding leaves the bytes cfitsio does if the padding is there, and
-/// cfitsio finds it. Without the padding, cfitsio itself writes the HDU
-/// where nothing finds it.
+/// block padding, or with zeros or blanks after it, leaves the bytes cfitsio
+/// does if the file ends with that padding, and cfitsio finds it.
+///
+/// cfitsio itself does the same with a block of filler, which the new header
+/// covers. Without the padding it writes the HDU where nothing finds it, and
+/// filler longer than the HDU it leaves after it.
 #[test]
-fn an_hdu_added_to_an_unpadded_file_is_where_cfitsio_adds_it_to_a_padded_one() {
+fn an_hdu_is_added_where_cfitsio_adds_it_to_a_file_with_just_its_padding() {
     let dir = tempfile::tempdir().unwrap();
     let [c, p] = ["cfitsio.fits", "pure.fits"].map(|name| dir.path().join(name));
     let files = [false, true].map(|table| {
@@ -172,21 +183,36 @@ fn an_hdu_added_to_an_unpadded_file_is_where_cfitsio_adds_it_to_a_padded_one() {
         std::fs::read(&c).unwrap()
     });
     for padded in files.into_iter().chain([ascii_table_file()]) {
-        let last = fitsio_pure::hdu::parse_fits(&padded).unwrap().hdus.pop();
-        let last = last.unwrap();
-        let unpadded = &padded[..last.data_start + last.data_len];
+        let filled = |byte, len| [&padded[..], &vec![byte; len]].concat();
+        let covered = [0, b' '].map(|byte| filled(byte, 2880));
+        let uncovered = [100, 5000, 20_000].map(|len| [filled(0, len), filled(b' ', len)]);
+        let unpadded = padded[..data_end(&padded)].to_vec();
         for table in [false, true] {
-            std::fs::write(&c, &padded).unwrap();
-            add_cfitsio(&mut fitsio::FitsFile::edit(&c).unwrap(), table);
-            for edit in [compat::FitsFile::edit, compat::FitsFile::edit_in_place] {
-                std::fs::write(&p, unpadded).unwrap();
-                add_pure(&mut edit(&p).unwrap(), table);
-                assert_same(&c, &p);
+            let by_cfitsio = |bytes: &[u8]| {
+                std::fs::write(&c, bytes).unwrap();
+                add_cfitsio(&mut fitsio::FitsFile::edit(&c).unwrap(), table);
+                std::fs::read(&c).unwrap()
+            };
+            for bytes in &covered {
+                assert!(by_cfitsio(bytes) == by_cfitsio(&padded));
             }
-            let mut f = fitsio::FitsFile::open(&p).unwrap();
-            assert_eq!(f.iter().count(), 3);
-            let hdu = f.hdu(2).unwrap();
-            assert_eq!(hdu.name(&mut f).unwrap(), "NEW");
+            by_cfitsio(&padded);
+            for bytes in uncovered
+                .iter()
+                .flatten()
+                .chain(&covered)
+                .chain([&unpadded])
+            {
+                for edit in [compat::FitsFile::edit, compat::FitsFile::edit_in_place] {
+                    std::fs::write(&p, bytes).unwrap();
+                    add_pure(&mut edit(&p).unwrap(), table);
+                    assert_same(&c, &p);
+                }
+                let mut f = fitsio::FitsFile::open(&p).unwrap();
+                assert_eq!(f.iter().count(), 3);
+                let hdu = f.hdu(2).unwrap();
+                assert_eq!(hdu.name(&mut f).unwrap(), "NEW");
+            }
         }
     }
 }

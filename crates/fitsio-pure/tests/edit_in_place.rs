@@ -536,19 +536,31 @@ const ADD_HDU: [(&str, AddHdu); 3] = [
     }),
 ];
 
-/// An HDU added to a file whose last lacks some of its padding goes where it
-/// would if it had it, and the padding is filled in.
+/// An HDU added to a file whose last lacks some of its padding, or has zeros
+/// or blanks after it, goes where it would if the file ended with that
+/// padding, and so does the end of the file.
 #[test]
-fn hdus_are_added_after_an_hdu_without_its_padding() {
+fn hdus_are_added_at_the_padded_end_of_the_last() {
     for (last, padded, data_end) in files_ending_in_each_kind() {
         for (new, add) in ADD_HDU {
             let mut whole = FitsFile::create_in_memory().unwrap();
             whole.set_data(padded.clone());
             add(&mut whole).unwrap();
             let expected = whole.into_bytes().unwrap();
-            for len in [data_end, data_end + 100, padded.len()] {
-                let what = format!("{new} after {last} cut to {len}");
-                let pair = Pair::of(&padded[..len]);
+            let cut = [data_end, data_end + 100, padded.len()]
+                .map(|len| (format!("cut to {len}"), padded[..len].to_vec()));
+            // Less than a header, whole blocks, part of one, more than the
+            // HDU takes, and more than is read at once.
+            let filled = [100, BLOCK, 5000, 20_000, (1 << 20) + 5000]
+                .into_iter()
+                .flat_map(|len| [(0, len), (b' ', len)])
+                .map(|(byte, len)| {
+                    let what = format!("and {len} bytes of {byte}");
+                    (what, [&padded[..], &vec![byte; len]].concat())
+                });
+            for (end, bytes) in cut.into_iter().chain(filled) {
+                let what = format!("{new} after {last} {end}");
+                let pair = Pair::of(&bytes);
                 for mut f in pair.edit() {
                     assert_eq!(add(&mut f).unwrap().number, 2, "{what}");
                     assert_eq!(f.num_hdus().unwrap(), 3, "{what}");
@@ -570,8 +582,9 @@ fn hdus_are_not_added_after_bytes_that_are_not_one() {
         vec![b'x'; 100],
         vec![b'x'; BLOCK],
         vec![b'x'; 5000],
-        vec![0; BLOCK],
-        vec![b' '; 2 * BLOCK],
+        // Neither only zeros nor only blanks.
+        [vec![0; BLOCK], vec![b' '; BLOCK]].concat(),
+        [vec![0; (1 << 20) + 5000], vec![1]].concat(),
     ];
     for (last, padded, _) in files_ending_in_each_kind() {
         for tail in &tails {

@@ -209,19 +209,35 @@ impl Storage {
         Ok(())
     }
 
-    /// Zero the bytes in `range`.
-    pub(crate) fn zero(&mut self, range: Range<usize>) -> Result<()> {
+    /// Set the bytes in `range` to `byte`.
+    pub(crate) fn fill(&mut self, range: Range<usize>, byte: u8) -> Result<()> {
         match self {
-            Storage::Memory(data) => data[range].fill(0),
+            Storage::Memory(data) => data[range].fill(byte),
             Storage::Disk { file, loaded, .. } => {
                 loaded.take();
-                let zeros = vec![0; CHUNK.min(range.len())];
+                let bytes = vec![byte; CHUNK.min(range.len())];
                 for start in range.clone().step_by(CHUNK) {
-                    file.write_at(start, &zeros[..CHUNK.min(range.end - start)])?;
+                    file.write_at(start, &bytes[..CHUNK.min(range.end - start)])?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// The byte that everything from `offset` to the end of the file is, if
+    /// it is all the same.
+    pub(crate) fn only_byte_from(&self, offset: usize) -> Result<Option<u8>> {
+        let mut bytes = vec![0; CHUNK.min(self.len().saturating_sub(offset))];
+        let mut only = None;
+        for start in (offset..self.len()).step_by(CHUNK) {
+            let chunk = &mut bytes[..CHUNK.min(self.len() - start)];
+            self.read_at(start, chunk, true)?;
+            let byte = *only.get_or_insert(chunk[0]);
+            if chunk.iter().any(|&b| b != byte) {
+                return Ok(None);
+            }
+        }
+        Ok(only)
     }
 
     /// Copy the bytes in `range` to `to`, as if all were read before any was
@@ -430,7 +446,15 @@ mod tests {
             storage.shift_tail(100, 100 + 2880).unwrap();
             storage.shift_tail(end, end + 3 * super::CHUNK).unwrap();
             storage.shift_tail(8000, 3000).unwrap();
-            storage.zero(50..super::CHUNK + 60).unwrap();
+            storage.fill(50..super::CHUNK + 60, 7).unwrap();
+            let len = storage.len();
+            assert_eq!(storage.only_byte_from(len).unwrap(), None);
+            assert_eq!(storage.only_byte_from(50).unwrap(), None);
+            storage.set_len(len + 2 * super::CHUNK).unwrap();
+            storage.fill(len..len + 2 * super::CHUNK, 9).unwrap();
+            assert_eq!(storage.only_byte_from(len).unwrap(), Some(9));
+            storage.write_at(len + super::CHUNK, &[8]).unwrap();
+            assert_eq!(storage.only_byte_from(len).unwrap(), None);
         }
         let super::Storage::Memory(memory) = memory else {
             unreachable!()

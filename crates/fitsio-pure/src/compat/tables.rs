@@ -1182,14 +1182,15 @@ fn grow_table(file: &mut FitsFile, idx: usize, rows: usize) -> Result<()> {
             }
             _ if new_end > old_end => {
                 storage.shift_tail(old_end, new_end)?;
-                storage.zero(new_data_end..new_end)?;
+                storage.fill(new_data_end..new_end, 0)?;
                 new_end
             }
             _ => new_end,
         };
         storage.copy_within(table_end..hdu.data_start + hdu.data_len, table_end + added)?;
         let new_rows = table_end..table_end + added;
-        storage.zero(new_rows.start..new_rows.end.min(zeroed_from.max(new_rows.start)))?;
+        let not_zeroed = new_rows.start..new_rows.end.min(zeroed_from.max(new_rows.start));
+        storage.fill(not_zeroed, 0)?;
 
         // The header last, as it describes the rest.
         for card in cards {

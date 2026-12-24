@@ -77,6 +77,8 @@ impl Changes {
 pub(crate) struct Moved {
     pub(crate) read: AtomicU64,
     pub(crate) written: AtomicU64,
+    /// How many more writes work before one, and only one, fails halfway.
+    pub(crate) writes_before_failure: Option<usize>,
 }
 
 impl DiskFile {
@@ -135,6 +137,16 @@ impl DiskFile {
     /// Write `bytes` at `offset`, all inside the file.
     pub(crate) fn write_at(&mut self, offset: usize, bytes: &[u8]) -> crate::Result<()> {
         self.check_inside(offset, bytes.len())?;
+        #[cfg(test)]
+        if let Some(left) = self.moved.writes_before_failure.take() {
+            if left == 0 {
+                let half = &bytes[..bytes.len() / 2];
+                self.file.write_all_at(offset as u64, half).unwrap();
+                self.changes.writes.fetch_add(1, Ordering::SeqCst);
+                return Err(crate::Error::Io(std::io::ErrorKind::Other.into()));
+            }
+            self.moved.writes_before_failure = Some(left - 1);
+        }
         let written = self.file.write_all_at(offset as u64, bytes);
         self.changes.writes.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]

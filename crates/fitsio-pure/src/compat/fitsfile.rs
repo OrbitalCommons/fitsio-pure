@@ -680,34 +680,42 @@ impl FitsFile {
     /// padded, after the file's last HDU.
     ///
     /// The last HDU is padded first if the file lacks its padding. cfitsio
-    /// doesn't, and then can't find the HDU it adds. Fails if the file has
-    /// bytes after its last HDU, which cfitsio overwrites.
+    /// doesn't, and then can't find the HDU it adds. Nothing but zeros or
+    /// nothing but blanks after the last HDU is filler, which the new one
+    /// replaces. Fails if the file has any other bytes there, which cfitsio
+    /// overwrites.
     fn append_hdu(&mut self, header: &[u8], data_len: usize) -> Result<()> {
         self.check_current()?;
         let last = self.parsed()?.hdus.last().expect("a file has an HDU");
         let start = last.data_start + padded_byte_len(last.data_len);
-        let fill = match last.info {
-            crate::hdu::HduInfo::AsciiTable { .. } => b' ',
-            _ => 0,
-        };
         let len = self.storage.len();
-        if len > start {
-            return Err(Error::Message(format!(
-                "can't add an HDU: the {} bytes after the last HDU, from byte {start}, are not an \
-                 HDU, and would be overwritten; remove them first",
-                len - start
-            )));
-        }
-        self.write_new_hdu(start, fill, header, data_len)
+        let filler = if len > start {
+            self.storage
+                .only_byte_from(start)?
+                .filter(|&byte| byte == 0 || byte == b' ')
+                .ok_or_else(|| {
+                    Error::Message(format!(
+                        "can't add an HDU: the {} bytes after the last HDU, from byte {start}, \
+                         are not an HDU, and would be overwritten; remove them first",
+                        len - start
+                    ))
+                })?
+        } else if let crate::hdu::HduInfo::AsciiTable { .. } = last.info {
+            b' '
+        } else {
+            0
+        };
+        self.write_new_hdu(start, filler, header, data_len)
     }
 
     /// Write an HDU with `header` and a zeroed data unit of `data_len` bytes,
-    /// padded, at `start`, filling the file up to there with `fill`. If that
-    /// fails, the file keeps its length.
+    /// padded, at `start`, and end the file there. If the file is shorter
+    /// than `start`, `filler` fills it up to there; if it is longer, `filler`
+    /// is all it has from there. If this fails, the file is left as it was.
     fn write_new_hdu(
         &mut self,
         start: usize,
-        fill: u8,
+        filler: u8,
         header: &[u8],
         data_len: usize,
     ) -> Result<()> {
@@ -715,16 +723,25 @@ impl FitsFile {
             .filter(|hdu| hdu.data_len == data_len)
             .ok_or_else(|| Error::Message("the new HDU's header is not valid".to_string()))?;
         self.dirty.store(true, Ordering::Relaxed);
-        let len = self.storage.len();
+        let storage = &mut self.storage;
+        let len = storage.len();
+        let data_start = start + header.len();
+        let end = data_start + padded_byte_len(data_len);
         // The data unit first, so that a file never ends in a header without
-        // its data.
-        let written = self
-            .storage
-            .set_len(start + header.len() + padded_byte_len(data_len))
-            .and_then(|()| self.storage.write_at(len, &vec![fill; start - len]))
-            .and_then(|()| self.storage.write_at(start, header));
+        // its data, and the file is only cut short once nothing else can fail.
+        let mut write = || {
+            storage.set_len(end.max(len))?;
+            storage.fill(len.min(start)..start, filler)?;
+            if filler != 0 {
+                storage.fill(data_start..end.min(len).max(data_start), 0)?;
+            }
+            storage.write_at(start, header)?;
+            storage.set_len(end)
+        };
+        let written = write();
         if written.is_err() {
-            let _ = self.storage.set_len(len);
+            let _ = storage.fill(start..end.min(len).max(start), filler);
+            let _ = storage.set_len(len);
         }
         self.headers_changed();
         if let (Ok(()), Some(parsed)) = (&written, self.cached_parse.get_mut()) {
@@ -2372,32 +2389,60 @@ mod tests {
         assert!(hdu_index::get(key).is_none());
     }
 
-    /// Adding an HDU after one without its padding pads it, but a failure to
-    /// leaves the file, and what the handle has of it, as they were.
+    /// Whichever write fails, adding an HDU leaves the file, and what the
+    /// handle has of it, as they were: short of its last HDU's padding, or
+    /// with less or more filler after it than the new HDU takes.
     #[test]
     fn failing_to_add_an_hdu_leaves_the_file_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("two.fits");
         two_image_file(&path);
-        let mut bytes = std::fs::read(&path).unwrap();
-        let last = crate::hdu::parse_fits(&bytes).unwrap().hdus.pop().unwrap();
-        bytes.truncate(last.data_start + last.data_len);
-        std::fs::write(&path, &bytes).unwrap();
-
-        // Every write to a file opened for reading fails.
-        let file = std::fs::File::open(&path).unwrap();
-        let meta = file.metadata().unwrap();
-        let storage = Storage::in_place(file, &meta);
-        let mut f = FitsFile::new(storage, path.clone(), FileOpenMode::ReadWrite);
+        let whole = std::fs::read(&path).unwrap();
+        let last = crate::hdu::parse_fits(&whole).unwrap().hdus.pop().unwrap();
+        let unpadded = whole[..last.data_start + last.data_len].to_vec();
+        let filled = |byte, len| [whole.clone(), vec![byte; len]].concat();
         let desc = ImageDescription {
             data_type: ImageType::Float,
             dimensions: &[4],
         };
+        for bytes in [
+            unpadded,
+            filled(0, 100),
+            filled(0, 20_000),
+            filled(b' ', 4000),
+            filled(b' ', 20_000),
+        ] {
+            let mut writes = 0;
+            loop {
+                std::fs::write(&path, &bytes).unwrap();
+                let mut f = FitsFile::edit_in_place(&path).unwrap();
+                let Storage::Disk { file, .. } = &mut f.storage else {
+                    panic!("a file on disk")
+                };
+                file.moved.writes_before_failure = Some(writes);
+                if f.create_image("NEW", &desc).is_ok() {
+                    break;
+                }
+                assert_eq!(f.num_hdus().unwrap(), 3);
+                assert!(std::fs::read(&path).unwrap() == bytes, "write {writes}");
+                // Nothing in the way of trying again.
+                assert_eq!(f.create_image("NEW", &desc).unwrap().number, 3);
+                writes += 1;
+            }
+            assert!(writes > 0);
+        }
+
+        // Every write to a file opened for reading fails.
+        std::fs::write(&path, &whole).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let storage = Storage::in_place(file, &meta);
+        let mut f = FitsFile::new(storage, path.clone(), FileOpenMode::ReadWrite);
         assert!(f.create_image("NEW", &desc).is_err());
-        assert_eq!(f.byte_len(), bytes.len());
+        assert_eq!(f.byte_len(), whole.len());
         assert_eq!(f.num_hdus().unwrap(), 3);
         drop(f);
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&path).unwrap(), whole);
     }
 
     #[test]
