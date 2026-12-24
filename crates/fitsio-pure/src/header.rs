@@ -1052,11 +1052,18 @@ fn detect_hdu_type(cards: &[Card]) -> Option<HduType> {
 /// Appends the END card and pads the final block with blank cards.
 /// The returned length is always a multiple of [`BLOCK_SIZE`].
 pub fn serialize_header(cards: &[Card]) -> Result<Vec<u8>> {
-    if let Some(hdu_type) = detect_hdu_type(cards) {
-        validate_required_keywords(hdu_type, cards)?;
-    }
     for value in cards.iter().filter_map(|card| card.value.as_ref()) {
         check_finite(value)?;
+    }
+    serialize_file_header(cards)
+}
+
+/// [`serialize_header`] for a header read from a file, which may hold a NaN
+/// or infinite value already. Such a card is written back, so that it doesn't
+/// stop the file's other cards from being edited.
+pub(crate) fn serialize_file_header(cards: &[Card]) -> Result<Vec<u8>> {
+    if let Some(hdu_type) = detect_hdu_type(cards) {
+        validate_required_keywords(hdu_type, cards)?;
     }
 
     let formatted: Vec<[u8; CARD_SIZE]> = cards.iter().flat_map(format_cards).collect();

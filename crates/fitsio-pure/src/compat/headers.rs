@@ -342,7 +342,7 @@ fn write_key_to_file(
     // Only this HDU's header changes. It is rewritten in place, so nothing
     // after it moves unless the header needs another block.
     cards.retain(|c| !c.is_end());
-    let header = crate::header::serialize_header(&cards)?;
+    let header = crate::header::serialize_file_header(&cards)?;
     file.replace_bytes(header_start..data_start, &header)
 }
 
@@ -399,7 +399,7 @@ pub(crate) fn write_commentary(
         insert_before_end(&mut cards, card);
     }
     cards.retain(|c| !c.is_end());
-    let header = crate::header::serialize_header(&cards)?;
+    let header = crate::header::serialize_file_header(&cards)?;
     file.replace_bytes(header_start..data_start, &header)
 }
 
@@ -617,6 +617,40 @@ mod tests {
             }
         }
         assert_eq!(f.data().unwrap(), before);
+        assert_eq!(hdu.read_key::<f64>(&f, "CCD-TEMP").unwrap(), -12.5);
+    }
+
+    /// A NaN the file already holds is kept when another key is updated, and
+    /// can be replaced by a finite value.
+    #[test]
+    fn a_nan_already_in_the_file_does_not_stop_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nan.fits");
+        {
+            let mut f = FitsFile::create(&path).open().unwrap();
+            let hdu = f.primary_hdu().unwrap();
+            hdu.write_key(&mut f, "CCD-TEMP", 1i64).unwrap();
+            hdu.write_key(&mut f, "OBJECT", "M31").unwrap();
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        let nan = format!("{:<80}", "CCD-TEMP=                  NaN");
+        let card = bytes
+            .chunks_mut(80)
+            .find(|card| card.starts_with(b"CCD-TEMP"))
+            .unwrap();
+        card.copy_from_slice(nan.as_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut f = FitsFile::edit(&path).unwrap();
+        let hdu = f.primary_hdu().unwrap();
+        hdu.write_key(&mut f, "OBJECT", "M33").unwrap();
+        assert_eq!(hdu.read_key::<String>(&f, "OBJECT").unwrap(), "M33");
+        assert!(f
+            .data()
+            .unwrap()
+            .chunks(80)
+            .any(|card| card == nan.as_bytes()));
+        hdu.write_key(&mut f, "CCD-TEMP", -12.5f64).unwrap();
         assert_eq!(hdu.read_key::<f64>(&f, "CCD-TEMP").unwrap(), -12.5);
     }
 

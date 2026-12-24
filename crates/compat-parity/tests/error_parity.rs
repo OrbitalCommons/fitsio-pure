@@ -325,3 +325,51 @@ fn nonfinite_keys_fail_as_in_fitsio() {
     assert_eq!(cards(&p_path), cards(&c_path));
     assert_eq!(cards(&p_path).len(), 1);
 }
+
+/// A NaN or infinite value the file already holds doesn't stop its other
+/// keys from being written, and the headers match `fitsio`'s.
+#[test]
+fn a_file_holding_nonfinite_keys_can_be_edited() {
+    let dir = tempfile::tempdir().unwrap();
+    let c_path = dir.path().join("c.fits");
+    let p_path = dir.path().join("p.fits");
+    {
+        let mut c = CFits::create(&c_path).open().unwrap();
+        let hdu = c.primary_hdu().unwrap();
+        for name in ["CCD-TEMP", "GAIN", "OBJECT"] {
+            hdu.write_key(&mut c, name, 1i64).unwrap();
+        }
+    }
+    let mut bytes = std::fs::read(&c_path).unwrap();
+    for (name, value) in [("CCD-TEMP", "NaN"), ("GAIN", "inf")] {
+        let card = bytes
+            .chunks_mut(80)
+            .find(|card| card.starts_with(name.as_bytes()))
+            .unwrap();
+        card.copy_from_slice(format!("{:<80}", format!("{name:<8}= {value:>20}")).as_bytes());
+    }
+    std::fs::write(&c_path, &bytes).unwrap();
+    std::fs::write(&p_path, &bytes).unwrap();
+    {
+        let mut c = CFits::edit(&c_path).unwrap();
+        let hdu = c.primary_hdu().unwrap();
+        hdu.write_key(&mut c, "NEWKEY", 2i64).unwrap();
+        hdu.write_key(&mut c, "HISTORY", "edited").unwrap();
+        let mut p = PFits::edit(&p_path).unwrap();
+        let hdu = p.primary_hdu().unwrap();
+        hdu.write_key(&mut p, "NEWKEY", 2i64).unwrap();
+        hdu.write_key(&mut p, "HISTORY", "edited").unwrap();
+    }
+    let header = |path: &Path| {
+        let bytes = std::fs::read(path).unwrap();
+        let cards: Vec<String> = bytes
+            .chunks(80)
+            .map(|card| String::from_utf8_lossy(card).into_owned())
+            .collect();
+        cards
+    };
+    assert_eq!(header(&p_path), header(&c_path));
+    assert!(header(&p_path)
+        .iter()
+        .any(|card| card.starts_with("GAIN    =                  inf")));
+}
