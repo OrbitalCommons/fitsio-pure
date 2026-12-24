@@ -213,6 +213,16 @@ fn compute_byte_width(repeat: usize, col_type: &BinaryColumnType) -> usize {
     }
 }
 
+/// [`compute_byte_width`] for a caller's `repeat`, `None` if it overflows.
+fn checked_byte_width(repeat: usize, col_type: &BinaryColumnType) -> Option<usize> {
+    match col_type {
+        BinaryColumnType::Bit => Some(repeat.div_ceil(8)),
+        BinaryColumnType::VarArrayP(_) => repeat.checked_mul(8),
+        BinaryColumnType::VarArrayQ(_) => repeat.checked_mul(16),
+        _ => repeat.checked_mul(binary_type_byte_size(col_type)),
+    }
+}
+
 fn make_keyword(name: &str) -> [u8; 8] {
     let mut k = [b' '; 8];
     let bytes = name.as_bytes();
@@ -397,6 +407,241 @@ pub fn read_binary_column_range(
     let row_data_start = hdu.data_start + start_row * naxis1;
 
     read_column_cells(fits_data, row_data_start, naxis1, num_rows, col, col_offset)
+}
+
+/// A caller-owned buffer for one fixed-width column, filled by
+/// [`read_binary_columns_into`].
+///
+/// The variant must match the column's type: `Float` for `E`, `Double` for
+/// `D`, and so on, as in [`BinaryColumnData`]. It holds `repeat` values a row.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum BinaryColumnBuffer<'a> {
+    /// Logical (L) column: `T` reads as `true`, anything else as `false`.
+    Logical(&'a mut [bool]),
+    /// Unsigned byte (B) column.
+    Byte(&'a mut [u8]),
+    /// 16-bit integer (I) column.
+    Short(&'a mut [i16]),
+    /// 32-bit integer (J) column.
+    Int(&'a mut [i32]),
+    /// 64-bit integer (K) column.
+    Long(&'a mut [i64]),
+    /// 32-bit float (E) column.
+    Float(&'a mut [f32]),
+    /// 64-bit float (D) column.
+    Double(&'a mut [f64]),
+    /// Complex float (C) column.
+    ComplexFloat(&'a mut [(f32, f32)]),
+    /// Complex double (M) column.
+    ComplexDouble(&'a mut [(f64, f64)]),
+}
+
+impl BinaryColumnBuffer<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Logical(b) => b.len(),
+            Self::Byte(b) => b.len(),
+            Self::Short(b) => b.len(),
+            Self::Int(b) => b.len(),
+            Self::Long(b) => b.len(),
+            Self::Float(b) => b.len(),
+            Self::Double(b) => b.len(),
+            Self::ComplexFloat(b) => b.len(),
+            Self::ComplexDouble(b) => b.len(),
+        }
+    }
+
+    fn matches(&self, col_type: BinaryColumnType) -> bool {
+        matches!(
+            (self, col_type),
+            (Self::Logical(_), BinaryColumnType::Logical)
+                | (Self::Byte(_), BinaryColumnType::Byte)
+                | (Self::Short(_), BinaryColumnType::Short)
+                | (Self::Int(_), BinaryColumnType::Int)
+                | (Self::Long(_), BinaryColumnType::Long)
+                | (Self::Float(_), BinaryColumnType::Float)
+                | (Self::Double(_), BinaryColumnType::Double)
+                | (Self::ComplexFloat(_), BinaryColumnType::ComplexFloat)
+                | (Self::ComplexDouble(_), BinaryColumnType::ComplexDouble)
+        )
+    }
+
+    /// Decode the `count` values of one cell into `self[at..at + count]`.
+    fn decode(&mut self, at: usize, count: usize, cell: &[u8]) {
+        match self {
+            Self::Logical(b) => {
+                for (v, &c) in b[at..at + count].iter_mut().zip(cell) {
+                    *v = c == b'T';
+                }
+            }
+            Self::Byte(b) => b[at..at + count].copy_from_slice(&cell[..count]),
+            Self::Short(b) => {
+                for (v, c) in b[at..at + count].iter_mut().zip(cell.chunks_exact(2)) {
+                    *v = read_i16_be(c);
+                }
+            }
+            Self::Int(b) => {
+                for (v, c) in b[at..at + count].iter_mut().zip(cell.chunks_exact(4)) {
+                    *v = read_i32_be(c);
+                }
+            }
+            Self::Long(b) => {
+                for (v, c) in b[at..at + count].iter_mut().zip(cell.chunks_exact(8)) {
+                    *v = read_i64_be(c);
+                }
+            }
+            Self::Float(b) => {
+                for (v, c) in b[at..at + count].iter_mut().zip(cell.chunks_exact(4)) {
+                    *v = read_f32_be(c);
+                }
+            }
+            Self::Double(b) => {
+                for (v, c) in b[at..at + count].iter_mut().zip(cell.chunks_exact(8)) {
+                    *v = read_f64_be(c);
+                }
+            }
+            Self::ComplexFloat(b) => {
+                for (v, c) in b[at..at + count].iter_mut().zip(cell.chunks_exact(8)) {
+                    *v = (read_f32_be(c), read_f32_be(&c[4..]));
+                }
+            }
+            Self::ComplexDouble(b) => {
+                for (v, c) in b[at..at + count].iter_mut().zip(cell.chunks_exact(16)) {
+                    *v = (read_f64_be(c), read_f64_be(&c[8..]));
+                }
+            }
+        }
+    }
+}
+
+/// Read rows `start_row..start_row + num_rows` of several columns of a binary
+/// table HDU into caller-owned buffers, in one pass over the rows.
+///
+/// `columns` is the table's [`parse_binary_table_columns`], parsed once and
+/// reused across calls, so reading a large table in chunks parses no header
+/// cards; a call makes one small allocation, none per row. Each entry of
+/// `reads` is a column index and a buffer of `num_rows * repeat` values of
+/// the column's type.
+/// Values are as stored, as [`read_binary_column_range`] reads them:
+/// `TSCALn`, `TZEROn` and `TNULLn` are not applied.
+///
+/// Only fixed-width columns are supported: logical, integer, float and
+/// complex. A string (`A`), bit (`X`) or variable-length (`P`, `Q`) column,
+/// a buffer of the wrong type or length, a column index or row range outside
+/// the table, or `columns` that do not fit the HDU's `TFIELDS` and `NAXIS1`
+/// or whose `byte_width` disagrees with `repeat` and the type are
+/// [`Error::InvalidValue`]; nothing is written then.
+///
+/// Only the requested rows need to be present in `fits_data`:
+/// [`read_binary_column_range`] rejects a table that ends early, but here only
+/// a requested row past the end of the data is [`Error::UnexpectedEof`].
+///
+/// ```
+/// use fitsio_pure::bintable::{
+///     parse_binary_table_columns, read_binary_columns_into, serialize_binary_table_hdu,
+///     BinaryColumnBuffer, BinaryColumnData, BinaryColumnDescriptor, BinaryColumnType,
+/// };
+/// use fitsio_pure::hdu::{parse_fits, HduInfo};
+/// use fitsio_pure::header::serialize_header;
+/// use fitsio_pure::primary::build_primary_header_extend;
+///
+/// let column = |name: &str, col_type, byte_width| BinaryColumnDescriptor {
+///     name: Some(name.into()),
+///     repeat: 1,
+///     col_type,
+///     byte_width,
+///     tdim: None,
+/// };
+/// let table = serialize_binary_table_hdu(
+///     &[column("X", BinaryColumnType::Float, 4), column("T", BinaryColumnType::Double, 8)],
+///     &[
+///         BinaryColumnData::Float(vec![1.0, 2.0, 3.0, 4.0]),
+///         BinaryColumnData::Double(vec![10.0, 20.0, 30.0, 40.0]),
+///     ],
+///     4,
+/// )?;
+/// let mut fits = serialize_header(&build_primary_header_extend(8, &[])?)?;
+/// fits.extend_from_slice(&table);
+///
+/// let hdu = &parse_fits(&fits)?.hdus[1];
+/// let HduInfo::BinaryTable { tfields, .. } = hdu.info else { unreachable!() };
+/// let columns = parse_binary_table_columns(&hdu.cards, tfields)?;
+///
+/// // Rows 1 and 2 of both columns, in one pass.
+/// let (mut x, mut t) = ([0f32; 2], [0f64; 2]);
+/// read_binary_columns_into(
+///     &fits,
+///     hdu,
+///     &columns,
+///     1,
+///     2,
+///     &mut [(0, BinaryColumnBuffer::Float(&mut x)), (1, BinaryColumnBuffer::Double(&mut t))],
+/// )?;
+/// assert_eq!((x, t), ([2.0, 3.0], [20.0, 30.0]));
+/// # Ok::<(), fitsio_pure::Error>(())
+/// ```
+pub fn read_binary_columns_into(
+    fits_data: &[u8],
+    hdu: &Hdu,
+    columns: &[BinaryColumnDescriptor],
+    start_row: usize,
+    num_rows: usize,
+    reads: &mut [(usize, BinaryColumnBuffer<'_>)],
+) -> Result<()> {
+    let HduInfo::BinaryTable {
+        naxis1,
+        naxis2,
+        tfields,
+        ..
+    } = hdu.info
+    else {
+        return Err(Error::InvalidHeader("not a binary table HDU"));
+    };
+    let width = columns
+        .iter()
+        .try_fold(0usize, |sum, c| sum.checked_add(c.byte_width));
+    // A wrong width on any column would shift the offsets of those after it.
+    let widths_agree = columns
+        .iter()
+        .all(|c| checked_byte_width(c.repeat, &c.col_type) == Some(c.byte_width));
+    if columns.len() != tfields || width.is_none_or(|w| w > naxis1) || !widths_agree {
+        return Err(Error::InvalidValue);
+    }
+    let end_row = start_row.checked_add(num_rows).ok_or(Error::InvalidValue)?;
+    if end_row > naxis2 {
+        return Err(Error::InvalidValue);
+    }
+
+    // (offset in the row, cell width in bytes, values per row) of each read.
+    let mut cells = Vec::with_capacity(reads.len());
+    for (col_index, buffer) in reads.iter() {
+        let col = columns.get(*col_index).ok_or(Error::InvalidValue)?;
+        if !buffer.matches(col.col_type) || Some(buffer.len()) != num_rows.checked_mul(col.repeat) {
+            return Err(Error::InvalidValue);
+        }
+        // The widths sum to at most NAXIS1, checked above.
+        let offset = columns[..*col_index].iter().map(|c| c.byte_width).sum();
+        cells.push((offset, col.byte_width, col.repeat));
+    }
+
+    let span = |rows: usize| rows.checked_mul(naxis1).ok_or(Error::UnexpectedEof);
+    let start = hdu
+        .data_start
+        .checked_add(span(start_row)?)
+        .ok_or(Error::UnexpectedEof)?;
+    let rows = fits_data
+        .get(start..start.saturating_add(span(num_rows)?))
+        .ok_or(Error::UnexpectedEof)?;
+    if naxis1 == 0 {
+        return Ok(());
+    }
+    for (row_index, row) in rows.chunks_exact(naxis1).enumerate() {
+        for ((_, buffer), &(offset, width, repeat)) in reads.iter_mut().zip(&cells) {
+            buffer.decode(row_index * repeat, repeat, &row[offset..offset + width]);
+        }
+    }
+    Ok(())
 }
 
 /// The number of table rows `data` fills in column `col`.
@@ -2974,5 +3219,287 @@ mod tests {
 
         let read_back = read_binary_column(&full_fits, &hdu, 0).unwrap();
         assert_eq!(read_back, new_data);
+    }
+
+    // --- read_binary_columns_into ---
+
+    /// A 7-row table of every fixed-width type, with a string, a bit and a
+    /// variable-length column among them, and its parsed columns.
+    fn mixed_table() -> (Vec<u8>, Hdu, Vec<BinaryColumnDescriptor>) {
+        let tforms = [
+            "1E", "8A", "1D", "1J", "3X", "1I", "1K", "1B", "1L", "2E", "1C", "1M", "1PJ",
+        ];
+        let columns: Vec<BinaryColumnDescriptor> = tforms
+            .iter()
+            .map(|t| {
+                let (repeat, col_type) = parse_tform_binary(t).unwrap();
+                BinaryColumnDescriptor {
+                    name: None,
+                    repeat,
+                    col_type,
+                    byte_width: compute_byte_width(repeat, &col_type),
+                    tdim: None,
+                }
+            })
+            .collect();
+        let naxis1: usize = columns.iter().map(|c| c.byte_width).sum();
+        let naxis2 = 7;
+        let mut raw = vec![0u8; naxis1 * naxis2];
+        // Distinct bytes everywhere, so a wrong offset reads a wrong value.
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i * 37 % 251) as u8;
+        }
+        // Logical cells hold T or F.
+        let logical_offset = column_offsets(&columns)[8];
+        for row in 0..naxis2 {
+            raw[row * naxis1 + logical_offset] = if row % 3 == 0 { b'T' } else { b'F' };
+        }
+        let header = make_bintable_header(naxis1, naxis2, tforms.len(), &tforms, &[]);
+        let (fits, hdu) = parse_test_hdu(&build_bintable_hdu(&header, &raw));
+        let parsed = parse_binary_table_columns(&hdu.cards, tforms.len()).unwrap();
+        assert_eq!(parsed, columns);
+        (fits, hdu, parsed)
+    }
+
+    /// Owned storage for one read, so tests can build `BinaryColumnBuffer`s.
+    #[derive(Debug, PartialEq)]
+    enum Owned {
+        Logical(Vec<bool>),
+        Byte(Vec<u8>),
+        Short(Vec<i16>),
+        Int(Vec<i32>),
+        Long(Vec<i64>),
+        Float(Vec<f32>),
+        Double(Vec<f64>),
+        ComplexFloat(Vec<(f32, f32)>),
+        ComplexDouble(Vec<(f64, f64)>),
+    }
+
+    impl Owned {
+        fn zeros(col_type: BinaryColumnType, len: usize) -> Self {
+            match col_type {
+                BinaryColumnType::Logical => Owned::Logical(vec![false; len]),
+                BinaryColumnType::Byte => Owned::Byte(vec![0; len]),
+                BinaryColumnType::Short => Owned::Short(vec![0; len]),
+                BinaryColumnType::Int => Owned::Int(vec![0; len]),
+                BinaryColumnType::Long => Owned::Long(vec![0; len]),
+                BinaryColumnType::Float => Owned::Float(vec![0.0; len]),
+                BinaryColumnType::Double => Owned::Double(vec![0.0; len]),
+                BinaryColumnType::ComplexFloat => Owned::ComplexFloat(vec![(0.0, 0.0); len]),
+                BinaryColumnType::ComplexDouble => Owned::ComplexDouble(vec![(0.0, 0.0); len]),
+                // Any buffer: the column type is what must be rejected.
+                _ => Owned::Byte(vec![0; len]),
+            }
+        }
+
+        fn buffer(&mut self) -> BinaryColumnBuffer<'_> {
+            match self {
+                Owned::Logical(v) => BinaryColumnBuffer::Logical(v),
+                Owned::Byte(v) => BinaryColumnBuffer::Byte(v),
+                Owned::Short(v) => BinaryColumnBuffer::Short(v),
+                Owned::Int(v) => BinaryColumnBuffer::Int(v),
+                Owned::Long(v) => BinaryColumnBuffer::Long(v),
+                Owned::Float(v) => BinaryColumnBuffer::Float(v),
+                Owned::Double(v) => BinaryColumnBuffer::Double(v),
+                Owned::ComplexFloat(v) => BinaryColumnBuffer::ComplexFloat(v),
+                Owned::ComplexDouble(v) => BinaryColumnBuffer::ComplexDouble(v),
+            }
+        }
+
+        /// Compare bit for bit, so NaN payloads count.
+        fn same_as(&self, data: &BinaryColumnData) -> bool {
+            let f32s = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .map(|x| x.to_bits())
+                    .eq(b.iter().map(|x| x.to_bits()))
+            };
+            let f64s = |a: &[f64], b: &[f64]| {
+                a.iter()
+                    .map(|x| x.to_bits())
+                    .eq(b.iter().map(|x| x.to_bits()))
+            };
+            match (self, data) {
+                (Owned::Logical(a), BinaryColumnData::Logical(b)) => a == b,
+                (Owned::Byte(a), BinaryColumnData::Byte(b)) => a == b,
+                (Owned::Short(a), BinaryColumnData::Short(b)) => a == b,
+                (Owned::Int(a), BinaryColumnData::Int(b)) => a == b,
+                (Owned::Long(a), BinaryColumnData::Long(b)) => a == b,
+                (Owned::Float(a), BinaryColumnData::Float(b)) => f32s(a, b),
+                (Owned::Double(a), BinaryColumnData::Double(b)) => f64s(a, b),
+                (Owned::ComplexFloat(a), BinaryColumnData::ComplexFloat(b)) => {
+                    let (a, b): (Vec<f32>, Vec<f32>) = (
+                        a.iter().flat_map(|&(r, i)| [r, i]).collect(),
+                        b.iter().flat_map(|&(r, i)| [r, i]).collect(),
+                    );
+                    f32s(&a, &b)
+                }
+                (Owned::ComplexDouble(a), BinaryColumnData::ComplexDouble(b)) => {
+                    let (a, b): (Vec<f64>, Vec<f64>) = (
+                        a.iter().flat_map(|&(r, i)| [r, i]).collect(),
+                        b.iter().flat_map(|&(r, i)| [r, i]).collect(),
+                    );
+                    f64s(&a, &b)
+                }
+                _ => false,
+            }
+        }
+    }
+
+    fn read_into(
+        fits: &[u8],
+        hdu: &Hdu,
+        columns: &[BinaryColumnDescriptor],
+        start_row: usize,
+        num_rows: usize,
+        owned: &mut [(usize, Owned)],
+    ) -> Result<()> {
+        let mut reads: Vec<(usize, BinaryColumnBuffer<'_>)> =
+            owned.iter_mut().map(|(c, o)| (*c, o.buffer())).collect();
+        read_binary_columns_into(fits, hdu, columns, start_row, num_rows, &mut reads)
+    }
+
+    #[test]
+    fn read_columns_into_equals_column_range_reads() {
+        let (fits, hdu, columns) = mixed_table();
+        let fixed = [0, 2, 3, 5, 6, 7, 8, 9, 10, 11];
+        let column_sets: [&[usize]; 5] = [
+            &fixed,
+            &[0],
+            &[11, 0, 9],    // out of table order
+            &[3, 3],        // one column twice
+            &[10, 8, 7, 2], // complex, logical, byte, double
+        ];
+        let ranges = [(0, 7), (0, 1), (6, 1), (2, 3), (0, 0), (7, 0), (4, 3)];
+        for set in column_sets {
+            for (start, n) in ranges {
+                let mut owned: Vec<(usize, Owned)> = set
+                    .iter()
+                    .map(|&c| (c, Owned::zeros(columns[c].col_type, n * columns[c].repeat)))
+                    .collect();
+                read_into(&fits, &hdu, &columns, start, n, &mut owned).unwrap();
+                for (c, got) in &owned {
+                    let want = read_binary_column_range(&fits, &hdu, *c, start, n).unwrap();
+                    assert!(
+                        got.same_as(&want),
+                        "column {c}, rows {start}+{n}: {got:?} != {want:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_columns_into_rejects_unsupported_columns() {
+        let (fits, hdu, columns) = mixed_table();
+        // 8A string, 3X bit array, 1PJ variable-length descriptor.
+        for c in [1, 4, 12] {
+            let mut owned = [(c, Owned::Byte(vec![7; 2 * columns[c].repeat]))];
+            assert!(matches!(
+                read_into(&fits, &hdu, &columns, 0, 2, &mut owned),
+                Err(Error::InvalidValue)
+            ));
+            assert_eq!(owned[0].1, Owned::Byte(vec![7; 2 * columns[c].repeat]));
+        }
+    }
+
+    #[test]
+    fn read_columns_into_rejects_bad_requests_and_writes_nothing() {
+        let (fits, hdu, columns) = mixed_table();
+        let floats = |n| Owned::Float(vec![9.0; n]);
+        let cases = [
+            (0, 2, vec![(0, floats(2)), (2, floats(2))]), // f32 buffer for a D column
+            (0, 2, vec![(0, floats(3))]),                 // wrong length
+            (0, 2, vec![(9, floats(2))]),                 // 2E needs 2 values a row
+            (6, 2, vec![(0, floats(2))]),                 // past the last row
+            (usize::MAX, 1, vec![(0, floats(1))]),        // overflowing row range
+            (0, 2, vec![(13, floats(2))]),                // no such column
+            (0, 2, vec![(0, floats(2)), (99, floats(2))]),
+        ];
+        for (start, n, mut owned) in cases {
+            assert!(matches!(
+                read_into(&fits, &hdu, &columns, start, n, &mut owned),
+                Err(Error::InvalidValue)
+            ));
+            for (_, o) in &owned {
+                if let Owned::Float(v) = o {
+                    assert!(v.iter().all(|&x| x == 9.0));
+                }
+            }
+        }
+        // Hand-built columns whose widths disagree with their types, or overflow.
+        let mut owned = [(0, floats(2))];
+        for (index, byte_width) in [(0, 8), (0, 2), (2, usize::MAX)] {
+            let mut bad = columns.clone();
+            bad[index].byte_width = byte_width;
+            assert!(matches!(
+                read_into(&fits, &hdu, &bad, 0, 2, &mut owned),
+                Err(Error::InvalidValue)
+            ));
+        }
+        // A wrong width on a column that is not read would shift the others.
+        let mut owned_d = [(2, Owned::Double(vec![9.0; 2]))];
+        for (index, repeat, byte_width) in [
+            (0, 1, 0),            // 1E
+            (1, 8, 4),            // 8A
+            (4, 3, 2),            // 3X
+            (12, 1, 4),           // 1PJ
+            (12, usize::MAX, 8),  // overflowing descriptor width
+            (11, usize::MAX, 16), // overflowing 1M width
+        ] {
+            let mut bad = columns.clone();
+            bad[index].repeat = repeat;
+            bad[index].byte_width = byte_width;
+            assert!(matches!(
+                read_into(&fits, &hdu, &bad, 0, 2, &mut owned_d),
+                Err(Error::InvalidValue)
+            ));
+            assert_eq!(owned_d[0].1, Owned::Double(vec![9.0; 2]));
+        }
+        let mut bad = columns.clone();
+        bad[7].repeat = 4; // a 1B column claiming four bytes a row
+        let mut bytes = [(7, Owned::Byte(vec![7; 8]))];
+        assert!(matches!(
+            read_into(&fits, &hdu, &bad, 0, 2, &mut bytes),
+            Err(Error::InvalidValue)
+        ));
+        // Columns that are not this table's.
+        let mut owned = [(0, floats(2))];
+        assert!(matches!(
+            read_into(&fits, &hdu, &columns[..3], 0, 2, &mut owned),
+            Err(Error::InvalidValue)
+        ));
+        // Not a binary table.
+        let primary = crate::hdu::parse_fits(&fits).unwrap().hdus.remove(0);
+        assert!(matches!(
+            read_into(&fits, &primary, &columns, 0, 2, &mut owned),
+            Err(Error::InvalidHeader(_))
+        ));
+        // The data ends early.
+        assert!(matches!(
+            read_into(
+                &fits[..hdu.data_start + 10],
+                &hdu,
+                &columns,
+                0,
+                2,
+                &mut owned
+            ),
+            Err(Error::UnexpectedEof)
+        ));
+    }
+
+    #[test]
+    fn read_columns_into_needs_only_the_requested_rows() {
+        let (fits, hdu, columns) = mixed_table();
+        let naxis1: usize = columns.iter().map(|c| c.byte_width).sum();
+        let two_rows = &fits[..hdu.data_start + 2 * naxis1];
+        let mut owned = [(0, Owned::Float(vec![0.0; 2]))];
+        read_into(two_rows, &hdu, &columns, 0, 2, &mut owned).unwrap();
+        let want = read_binary_column_range(&fits, &hdu, 0, 0, 2).unwrap();
+        assert!(owned[0].1.same_as(&want));
+        assert!(matches!(
+            read_into(two_rows, &hdu, &columns, 1, 2, &mut owned),
+            Err(Error::UnexpectedEof)
+        ));
     }
 }

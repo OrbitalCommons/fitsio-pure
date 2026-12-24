@@ -31,3 +31,8 @@ required-features = ["pure"]
 name = "reopen-benchmark"
 path = "src/reopen_bench.rs"
 required-features = ["pure"]
+
+[[bin]]
+name = "table-benchmark"
+path = "src/table_bench.rs"
+required-features = ["pure"]
