@@ -126,6 +126,12 @@ impl DiskFile {
         self.headers_seen.load(Ordering::SeqCst) != self.changes.headers.load(Ordering::SeqCst)
     }
 
+    /// How many times this process has written to the file in place: what was
+    /// read from it when this was another number may be out of date.
+    pub(crate) fn writes(&self) -> u64 {
+        self.changes.writes.load(Ordering::SeqCst)
+    }
+
     /// Write `bytes` at `offset`, all inside the file.
     pub(crate) fn write_at(&mut self, offset: usize, bytes: &[u8]) -> crate::Result<()> {
         self.check_inside(offset, bytes.len())?;
@@ -213,7 +219,7 @@ impl DiskFile {
         }
         // Counted before reading, so a write during the read makes the block
         // stale.
-        let writes = self.changes.writes.load(Ordering::SeqCst);
+        let writes = self.writes();
         // Read without holding the lock, so other threads' reads of kept
         // blocks don't wait for this one.
         let start = number * Self::BLOCK;
@@ -252,7 +258,7 @@ impl DiskFile {
         // The blocks are only ever whole, so a panic elsewhere can't leave
         // them inconsistent.
         let mut blocks = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
-        let writes = self.changes.writes.load(Ordering::SeqCst);
+        let writes = self.writes();
         blocks.retain(|b| b.writes == writes);
         blocks
     }

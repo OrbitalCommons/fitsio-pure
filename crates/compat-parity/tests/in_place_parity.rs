@@ -20,14 +20,16 @@ macro_rules! edits {
             hdu.write_image(f, &(0..600).map(|i| i as f32).collect::<Vec<_>>())
                 .unwrap();
             hdu.write_key(f, "OBJECT", "M31").unwrap();
-            let columns = [("ID", ColumnDataType::Int), ("FLUX", ColumnDataType::Double)].map(
-                |(name, data_type)| {
-                    ColumnDescription::new(name)
-                        .with_type(data_type)
-                        .create()
-                        .unwrap()
-                },
-            );
+            let columns = [
+                ("ID", ColumnDataType::Int),
+                ("FLUX", ColumnDataType::Double),
+            ]
+            .map(|(name, data_type)| {
+                ColumnDescription::new(name)
+                    .with_type(data_type)
+                    .create()
+                    .unwrap()
+            });
             let hdu = f.create_table("ROWS".to_string(), &columns).unwrap();
             hdu.write_col(f, "ID", &[1i32, 2, 3]).unwrap();
             let desc = ImageDescription {
@@ -108,6 +110,85 @@ fn files_created_in_place_have_the_bytes_cfitsio_writes() {
     edit_pure(&mut f);
     drop(f);
     assert_same(&c, &p);
+}
+
+/// Adding an HDU to either crate's `FitsFile`: an image, or a table.
+macro_rules! add_hdu {
+    ($name:ident, $fitsio:ident) => {
+        fn $name(f: &mut $fitsio::FitsFile, table: bool) {
+            use $fitsio::images::{ImageDescription, ImageType};
+            use $fitsio::tables::{ColumnDataType, ColumnDescription};
+            if table {
+                let column = ColumnDescription::new("A")
+                    .with_type(ColumnDataType::Short)
+                    .create()
+                    .unwrap();
+                let hdu = f.create_table("NEW".to_string(), &[column]).unwrap();
+                hdu.write_col(f, "A", &[7i16; 5]).unwrap();
+            } else {
+                let desc = ImageDescription {
+                    data_type: ImageType::Short,
+                    dimensions: &[3, 4],
+                };
+                let hdu = f.create_image("NEW", &desc).unwrap();
+                hdu.write_image(f, &[7i16; 12]).unwrap();
+            }
+        }
+    };
+}
+add_hdu!(add_cfitsio, fitsio);
+add_hdu!(add_pure, compat);
+
+/// A file ending in an ASCII table.
+fn ascii_table_file() -> Vec<u8> {
+    use fitsio_pure::table::{
+        serialize_ascii_table_hdu, AsciiColumnData, AsciiColumnDescriptor, AsciiColumnFormat,
+    };
+    let column = AsciiColumnDescriptor {
+        name: Some("ID".to_string()),
+        format: AsciiColumnFormat::Integer(6),
+        tbcol: 0,
+    };
+    let ids = AsciiColumnData::Integer(vec![12; 5]);
+    let mut bytes = compat::FitsFile::create_in_memory()
+        .and_then(|f| f.into_bytes())
+        .unwrap();
+    bytes.extend(serialize_ascii_table_hdu(&[column], &[ids]).unwrap());
+    bytes
+}
+
+/// An HDU added after an image, a binary table or an ASCII table without its
+/// block padding leaves the bytes cfitsio does if the padding is there, and
+/// cfitsio finds it. Without the padding, cfitsio itself writes the HDU
+/// where nothing finds it.
+#[test]
+fn an_hdu_added_to_an_unpadded_file_is_where_cfitsio_adds_it_to_a_padded_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let [c, p] = ["cfitsio.fits", "pure.fits"].map(|name| dir.path().join(name));
+    let files = [false, true].map(|table| {
+        let mut f = fitsio::FitsFile::create(&c).overwrite().open().unwrap();
+        add_cfitsio(&mut f, table);
+        drop(f);
+        std::fs::read(&c).unwrap()
+    });
+    for padded in files.into_iter().chain([ascii_table_file()]) {
+        let last = fitsio_pure::hdu::parse_fits(&padded).unwrap().hdus.pop();
+        let last = last.unwrap();
+        let unpadded = &padded[..last.data_start + last.data_len];
+        for table in [false, true] {
+            std::fs::write(&c, &padded).unwrap();
+            add_cfitsio(&mut fitsio::FitsFile::edit(&c).unwrap(), table);
+            for edit in [compat::FitsFile::edit, compat::FitsFile::edit_in_place] {
+                std::fs::write(&p, unpadded).unwrap();
+                add_pure(&mut edit(&p).unwrap(), table);
+                assert_same(&c, &p);
+            }
+            let mut f = fitsio::FitsFile::open(&p).unwrap();
+            assert_eq!(f.iter().count(), 3);
+            let hdu = f.hdu(2).unwrap();
+            assert_eq!(hdu.name(&mut f).unwrap(), "NEW");
+        }
+    }
 }
 
 #[test]

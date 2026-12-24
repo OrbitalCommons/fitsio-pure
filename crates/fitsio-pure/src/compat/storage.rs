@@ -26,12 +26,34 @@ pub(crate) enum Storage {
     Disk {
         file: DiskFile,
         /// The whole file, once [`FitsFile::data`](super::FitsFile::data)
-        /// has been asked for it, until the file is next written to.
-        loaded: OnceLock<Vec<u8>>,
+        /// has been asked for it, until this handle next writes to it.
+        loaded: OnceLock<Loaded>,
         /// Where a read-only file's HDUs lie; `None` for a file edited in
         /// place, whose headers are kept parsed instead.
         index: Option<Box<DiskIndex>>,
     },
+}
+
+/// All of a file on disk, as it was after so many writes.
+pub(crate) struct Loaded {
+    pub(crate) bytes: Vec<u8>,
+    writes: u64,
+}
+
+impl Loaded {
+    pub(crate) fn read(file: &DiskFile) -> Result<Loaded> {
+        // Counted before reading, so a write during the read makes the copy
+        // stale.
+        let writes = file.writes();
+        let mut bytes = vec![0; file.len()];
+        file.read_direct_at(0, &mut bytes)?;
+        Ok(Loaded { bytes, writes })
+    }
+
+    /// Whether no handle in this process has written to `file` since.
+    pub(crate) fn is_current(&self, file: &DiskFile) -> bool {
+        self.writes == file.writes()
+    }
 }
 
 /// Where the HDUs of a file opened read-only lie.
@@ -96,15 +118,14 @@ impl Storage {
         matches!(self, Storage::Disk { index: None, .. })
     }
 
-    /// The whole file, if reads can use a copy of it in memory. Another
-    /// handle may write to a file edited in place, so its reads don't.
+    /// The whole file, if it is in memory and as it is on disk.
     pub(crate) fn in_memory(&self) -> Option<&[u8]> {
         match self {
             Storage::Memory(data) => Some(data),
-            Storage::Disk { loaded, index, .. } => {
-                index.as_ref()?;
-                loaded.get().map(Vec::as_slice)
-            }
+            Storage::Disk { file, loaded, .. } => loaded
+                .get()
+                .filter(|loaded| loaded.is_current(file))
+                .map(|loaded| loaded.bytes.as_slice()),
         }
     }
 
@@ -113,15 +134,13 @@ impl Storage {
     pub(crate) fn read_at(&self, offset: usize, buf: &mut [u8], sparse: bool) -> Result<()> {
         let data = match self {
             Storage::Memory(data) => data,
-            Storage::Disk {
-                file,
-                loaded,
-                index,
-            } => match loaded.get().filter(|_| index.is_some()) {
-                Some(data) => data,
-                None if sparse => return Ok(file.read_sparse_at(offset, buf)?),
-                None => return Ok(file.read_at(offset, buf)?),
-            },
+            Storage::Disk { file, loaded, .. } => {
+                match loaded.get().filter(|loaded| loaded.is_current(file)) {
+                    Some(loaded) => &loaded.bytes,
+                    None if sparse => return Ok(file.read_sparse_at(offset, buf)?),
+                    None => return Ok(file.read_at(offset, buf)?),
+                }
+            }
         };
         let bytes = offset
             .checked_add(buf.len())

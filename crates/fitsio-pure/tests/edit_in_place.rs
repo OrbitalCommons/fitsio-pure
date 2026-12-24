@@ -362,7 +362,7 @@ fn open_handles_read_what_was_written_or_fail() {
     let reader = FitsFile::open(&path).unwrap();
     let other = FitsFile::edit_in_place(&path).unwrap();
     let snapshot = FitsFile::open(&path).unwrap();
-    let before = snapshot.data().unwrap().to_vec();
+    snapshot.data().unwrap();
     let handles = [&reader, &other];
     let pixels = |f: &FitsFile, name: &str| {
         let hdu = f.hdu(name)?;
@@ -412,11 +412,182 @@ fn open_handles_read_what_was_written_or_fail() {
     drop(other);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 
-    // A file read whole is as it was.
-    assert_eq!(snapshot.data().unwrap(), before);
-    assert_eq!(pixels(&snapshot, "AFTER").unwrap(), [0; 4]);
+    // Nor does a handle that has read the file whole read that copy.
+    for error in [
+        snapshot.data().map(|_| ()).unwrap_err(),
+        pixels(&snapshot, "AFTER").map(|_| ()).unwrap_err(),
+        snapshot.into_bytes().map(|_| ()).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("changed"), "{error}");
+    }
     drop(writer);
     assert_eq!(read_anew(&path).0, 3);
+}
+
+/// A handle whose `data` was read before another wrote pixels reads the new
+/// ones, and doesn't pass off its copy as the file's bytes.
+#[cfg(unix)]
+#[test]
+fn bytes_read_before_another_handle_wrote_are_not_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file.fits");
+    sci_file(&path);
+    let mut writer = FitsFile::edit_in_place(&path).unwrap();
+    let handles = [
+        FitsFile::open(&path).unwrap(),
+        FitsFile::edit_in_place(&path).unwrap(),
+    ];
+    let before = std::fs::read(&path).unwrap();
+    for f in &handles {
+        assert_eq!(f.data().unwrap(), before);
+    }
+
+    let sci = writer.hdu("SCI").unwrap();
+    sci.write_image(&mut writer, &[5; 4]).unwrap();
+    let after = std::fs::read(&path).unwrap();
+    assert_ne!(after, before);
+    for mut f in handles {
+        let hdu = f.hdu("SCI").unwrap();
+        assert_eq!(hdu.read_image::<Vec<i32>>(&f).unwrap(), [5; 4]);
+        assert_eq!(hdu.read_section::<Vec<i32>>(&f, 1, 2).unwrap(), [5]);
+        let error = f.data().unwrap_err().to_string();
+        assert!(error.contains("open it again"), "{error}");
+        if f.is_in_place() {
+            // Its own write drops the copy.
+            hdu.write_section(&mut f, 0, 1, &[6]).unwrap();
+            assert_eq!(f.data().unwrap(), std::fs::read(&path).unwrap());
+            sci.write_image(&mut writer, &[5; 4]).unwrap();
+        }
+        assert_eq!(f.into_bytes().unwrap(), after);
+    }
+}
+
+/// Files ending in an image, a binary table and an ASCII table, each with
+/// where its data ends, short of its padding.
+fn files_ending_in_each_kind() -> [(&'static str, Vec<u8>, usize); 3] {
+    use fp::table::{serialize_ascii_table_hdu, AsciiColumnData, AsciiColumnDescriptor};
+    let mut image = FitsFile::create_in_memory().unwrap();
+    let desc = ImageDescription {
+        data_type: ImageType::Long,
+        dimensions: &[4],
+    };
+    let hdu = image.create_image("LAST", &desc).unwrap();
+    hdu.write_image(&mut image, &[-1; 4]).unwrap();
+
+    let mut table = FitsFile::create_in_memory().unwrap();
+    let column = ColumnDescription::new("ID")
+        .with_type(ColumnDataType::Int)
+        .create()
+        .unwrap();
+    let hdu = table.create_table("LAST", &[column]).unwrap();
+    hdu.write_col(&mut table, "ID", &[-1; 5]).unwrap();
+
+    let column = AsciiColumnDescriptor {
+        name: Some("ID".to_string()),
+        format: fp::table::AsciiColumnFormat::Integer(6),
+        tbcol: 0,
+    };
+    let ids = AsciiColumnData::Integer(vec![12; 5]);
+    let mut ascii = FitsFile::create_in_memory().unwrap().into_bytes().unwrap();
+    ascii.extend(serialize_ascii_table_hdu(&[column], &[ids]).unwrap());
+
+    [
+        ("image", image.into_bytes().unwrap()),
+        ("table", table.into_bytes().unwrap()),
+        ("ascii", ascii),
+    ]
+    .map(|(kind, mut bytes)| {
+        let last = fp::hdu::parse_fits(&bytes).unwrap().hdus.pop().unwrap();
+        let data_end = last.data_start + last.data_len;
+        // As the standard has it, which the ASCII table's isn't.
+        bytes[data_end..].fill(if kind == "ascii" { b' ' } else { 0 });
+        (kind, bytes, data_end)
+    })
+}
+
+type AddHdu = fn(&mut FitsFile) -> Result<fp::compat::hdu::FitsHdu, Error>;
+
+/// Each way to add an HDU, called `NEW`.
+const ADD_HDU: [(&str, AddHdu); 3] = [
+    ("image", |f| {
+        let desc = ImageDescription {
+            data_type: ImageType::Short,
+            dimensions: &[3],
+        };
+        let hdu = f.create_image("NEW", &desc)?;
+        hdu.write_image(f, &[7i16; 3])?;
+        Ok(hdu)
+    }),
+    ("table", |f| {
+        let column = ColumnDescription::new("A")
+            .with_type(ColumnDataType::Short)
+            .create()?;
+        let hdu = f.create_table("NEW", &[column])?;
+        hdu.write_col(f, "A", &[7i16; 3])?;
+        Ok(hdu)
+    }),
+    ("ascii", |f| {
+        let column = fp::table::AsciiColumnDescriptor {
+            name: Some("A".to_string()),
+            format: fp::table::AsciiColumnFormat::Integer(6),
+            tbcol: 0,
+        };
+        f.create_ascii_table("NEW", &[column])
+    }),
+];
+
+/// An HDU added to a file whose last lacks some of its padding goes where it
+/// would if it had it, and the padding is filled in.
+#[test]
+fn hdus_are_added_after_an_hdu_without_its_padding() {
+    for (last, padded, data_end) in files_ending_in_each_kind() {
+        for (new, add) in ADD_HDU {
+            let mut whole = FitsFile::create_in_memory().unwrap();
+            whole.set_data(padded.clone());
+            add(&mut whole).unwrap();
+            let expected = whole.into_bytes().unwrap();
+            for len in [data_end, data_end + 100, padded.len()] {
+                let what = format!("{new} after {last} cut to {len}");
+                let pair = Pair::of(&padded[..len]);
+                for mut f in pair.edit() {
+                    assert_eq!(add(&mut f).unwrap().number, 2, "{what}");
+                    assert_eq!(f.num_hdus().unwrap(), 3, "{what}");
+                }
+                assert_same_bytes(&expected, &pair.assert_same(&what), &what);
+                for path in pair.paths() {
+                    let f = FitsFile::open(path).unwrap();
+                    assert_eq!(f.hdu("NEW").unwrap().number, 2, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// Bytes after the last HDU aren't overwritten, and don't hide a new HDU.
+#[test]
+fn hdus_are_not_added_after_bytes_that_are_not_one() {
+    let tails = [
+        vec![b'x'; 100],
+        vec![b'x'; BLOCK],
+        vec![b'x'; 5000],
+        vec![0; BLOCK],
+        vec![b' '; 2 * BLOCK],
+    ];
+    for (last, padded, _) in files_ending_in_each_kind() {
+        for tail in &tails {
+            let bytes = [&padded[..], tail].concat();
+            for (new, add) in ADD_HDU {
+                let what = format!("{new} after {last} and {} bytes", tail.len());
+                let pair = Pair::of(&bytes);
+                for mut f in pair.edit() {
+                    let error = add(&mut f).map(|_| ()).unwrap_err().to_string();
+                    assert!(error.contains("after the last HDU"), "{what}: {error}");
+                    assert_eq!(f.num_hdus().unwrap(), 2, "{what}");
+                }
+                assert_same_bytes(&bytes, &pair.assert_same(&what), &what);
+            }
+        }
+    }
 }
 
 #[test]

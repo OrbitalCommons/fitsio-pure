@@ -147,7 +147,9 @@ Use `edit` and `create` unless the file is too large for them, or can be made ag
 - The file keeps its inode, hard links and permissions, and symbolic links are followed.
 - `create(path).overwrite().in_place()` empties the old file as soon as it is opened.
 - gzip-compressed files, and `[compress …]` specs, are refused. Use `edit` or `create`.
-- Change a file through one handle at a time. An HDU whose header or place another handle has changed is an error to use (on Unix) until the file is opened again.
+- Change a file through one handle at a time. An HDU whose header or place another handle has changed is an error to use (on Unix) until the file is opened again. So is `data()`, if it had read the file before another handle wrote to it.
+
+Whichever you use, call `flush` before dropping the file. Dropping it saves it too, but can't return an error, so one is lost, and with it maybe the changes.
 
 ## API comparison: fitsio vs fitsio-pure compat
 
