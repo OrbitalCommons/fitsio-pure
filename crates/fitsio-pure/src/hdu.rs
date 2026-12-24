@@ -572,50 +572,21 @@ where
             }
             return Err(Error::UnexpectedEof);
         }
-        let header_len = header_data.len();
-        let (cards, extra) = match decode(&header_data) {
-            Ok(decoded) => decoded,
+        let (hdu, extra) = match read_hdu(&header_data, offset, hdus.is_empty(), &mut decode) {
+            Ok(read) => read,
             Err(_) if !hdus.is_empty() => break,
             Err(e) => return Err(e),
         };
-
-        let is_primary = hdus.is_empty() && is_primary_hdu(&cards);
-        if hdus.is_empty() && !is_primary {
-            return Err(Error::InvalidHeader("first HDU must be primary"));
-        }
-
-        let info = match parse_hdu_info(&cards, is_primary) {
-            Ok(info) => info,
-            Err(_) if !hdus.is_empty() => break,
-            Err(e) => return Err(e),
-        };
-        let data_len = match compute_data_byte_len(&cards, is_primary) {
-            Ok(len) => len,
-            Err(_) if !hdus.is_empty() => break,
-            Err(e) => return Err(e),
-        };
-        let data_start = offset + header_len;
 
         // Require that all actual data bytes are present, but allow
         // the trailing block padding to be missing.  Many real-world
         // files (HiPS tiles from Aladin/Hipsgen) omit trailing padding.
-        if data_len > 0 && data_start + data_len > len {
+        if hdu.data_len > 0 && hdu.data_start + hdu.data_len > len {
             return Err(Error::UnexpectedEof);
         }
 
-        hdus.push((
-            Hdu {
-                info,
-                header_start: offset,
-                data_start,
-                data_len,
-                cards,
-            },
-            extra,
-        ));
-
-        let padded_data = padded_byte_len(data_len);
-        offset = data_start + padded_data;
+        offset = hdu.data_start + padded_byte_len(hdu.data_len);
+        hdus.push((hdu, extra));
         if offset >= len {
             break;
         }
@@ -626,6 +597,40 @@ where
     }
 
     Ok(hdus)
+}
+
+/// The HDU whose header, up to the end of the block with its `END` card, is
+/// `header`, at `offset` of a file whose `first` HDU it is or isn't.
+fn read_hdu<D, T>(header: &[u8], offset: usize, first: bool, mut decode: D) -> Result<(Hdu, T)>
+where
+    D: FnMut(&[u8]) -> Result<(Vec<Card>, T)>,
+{
+    let (cards, extra) = decode(header)?;
+    let is_primary = first && is_primary_hdu(&cards);
+    if first && !is_primary {
+        return Err(Error::InvalidHeader("first HDU must be primary"));
+    }
+    let hdu = Hdu {
+        info: parse_hdu_info(&cards, is_primary)?,
+        header_start: offset,
+        data_start: offset + header.len(),
+        data_len: compute_data_byte_len(&cards, is_primary)?,
+        cards,
+    };
+    Ok((hdu, extra))
+}
+
+/// The HDU [`parse_fits_headers`] finds at `offset` of a file with `header`
+/// written there, if it is one and `header` is the whole of its header.
+#[cfg(feature = "compat")]
+pub(crate) fn hdu_of_header(header: &[u8], offset: usize, first: bool) -> Option<Hdu> {
+    if header_byte_len(header).ok()? != header.len() {
+        return None;
+    }
+    let decode = |header: &[u8]| Ok((parse_header_blocks(header)?, ()));
+    read_hdu(header, offset, first, decode)
+        .ok()
+        .map(|(hdu, ())| hdu)
 }
 
 #[cfg(test)]

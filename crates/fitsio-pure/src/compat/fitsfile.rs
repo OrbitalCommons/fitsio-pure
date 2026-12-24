@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -11,9 +12,11 @@ use super::errors::{Error, Result};
 use super::hdu::FitsHdu;
 use super::hdu_index::{self, FileKey, Index};
 use super::images::ImageDescription;
+use super::storage::{DiskHeaders, DiskIndex, Old, Storage};
 use super::sys;
 use super::tables::TableLayout;
-use crate::io::{write_atomic_with, Durability};
+use crate::block::padded_byte_len;
+use crate::io::{sync_dir_of, write_atomic_with, Durability};
 
 /// Whether a file is opened for reading or writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +29,11 @@ pub enum FileOpenMode {
 ///
 /// A file opened with [`FitsFile::open`] is read on demand: opening it reads
 /// the headers alone, and image and table reads fetch only the pixels or
-/// rows they return.
-/// Writable and in-memory files are held in memory whole.
+/// rows they return. A file opened with [`FitsFile::edit_in_place`], or created
+/// with [`NewFitsFile::in_place`], is read the same way, and written where it
+/// is as each change is made.
+/// Other writable files, and in-memory ones, are held in memory whole, and
+/// the writable ones saved whole.
 ///
 /// The parse cache is a [`OnceLock`], so `&FitsFile` is `Sync` and one open
 /// file can be shared across threads (reading every column of a table in
@@ -50,44 +56,15 @@ pub struct FitsFile {
     durability: Durability,
     /// Whether the bytes differ from the file on disk: set by every change
     /// and on create, cleared by a save. Saves only happen when it is set.
+    /// For a file edited in place, whether it has changed since it was last
+    /// fsynced.
     dirty: AtomicBool,
-}
-
-/// Where an open file's bytes are.
-enum Storage {
-    /// The whole file, in memory.
-    Memory(Vec<u8>),
-    /// A file on disk opened read-only, read as needed. `loaded` holds the
-    /// whole file once something has needed all of it.
-    Disk {
-        file: DiskFile,
-        len: usize,
-        loaded: OnceLock<Vec<u8>>,
-        /// Where the HDUs lie, found by walking the headers since the file
-        /// was opened.
-        headers: OnceLock<DiskHeaders>,
-        /// The file's identity, for the process-wide [`hdu_index`] cache.
-        key: Option<FileKey>,
-        /// Where the HDUs lay when the file was last walked, from that cache,
-        /// used until the file is walked again. Each HDU's header is checked
-        /// against the file when the HDU is first used.
-        cached: Option<DiskHeaders>,
-    },
-}
-
-/// The HDUs of a file on disk: where each lies, from a skim of the headers
-/// when the file was opened, and each header's cards, parsed when its HDU
-/// is first used.
-struct DiskHeaders {
-    spans: Index,
-    hdus: Box<[OnceLock<crate::hdu::Hdu>]>,
-}
-
-impl DiskHeaders {
-    fn new(spans: Index) -> Self {
-        let hdus = spans.iter().map(|_| OnceLock::new()).collect();
-        DiskHeaders { spans, hdus }
-    }
+    /// Whether this is a new file created in place, whose directory a durable
+    /// flush fsyncs too.
+    new_in_place: bool,
+    /// An error writing to the file from [`FitsFile::set_data`], which can't
+    /// return it, for the next `flush`.
+    unreported: Mutex<Option<Error>>,
 }
 
 /// Builder for creating a new FITS file.
@@ -96,6 +73,7 @@ pub struct NewFitsFile<'a> {
     image_description: Option<ImageDescription<'a>>,
     overwrite: bool,
     durable: bool,
+    in_place: bool,
 }
 
 /// Trait for types that can identify an HDU (by index or name).
@@ -192,6 +170,22 @@ impl DescribesHdu for String {
 }
 
 impl FitsFile {
+    fn new(storage: Storage, filename: PathBuf, mode: FileOpenMode) -> Self {
+        FitsFile {
+            storage,
+            filename,
+            mode,
+            in_memory: false,
+            cached_parse: OnceLock::new(),
+            table_layouts: Mutex::default(),
+            compression: None,
+            durability: Durability::Atomic,
+            dirty: AtomicBool::new(false),
+            new_in_place: false,
+            unreported: Mutex::default(),
+        }
+    }
+
     /// Open an existing FITS file in read-only mode.
     ///
     /// Only the headers are read here, and only skimmed: each HDU's header
@@ -229,25 +223,16 @@ impl FitsFile {
         } else {
             let key = FileKey::of(&meta);
             Storage::Disk {
-                file: DiskFile::new(file, len),
-                len,
+                file: DiskFile::new(file, len, key.map(|key| key.id)),
                 loaded: OnceLock::new(),
-                headers: OnceLock::new(),
-                cached: key.and_then(hdu_index::get).map(DiskHeaders::new),
-                key,
+                index: Some(Box::new(DiskIndex {
+                    headers: OnceLock::new(),
+                    cached: key.and_then(hdu_index::get).map(DiskHeaders::new),
+                    key,
+                })),
             }
         };
-        let file = FitsFile {
-            storage,
-            filename: path.to_path_buf(),
-            mode: FileOpenMode::ReadOnly,
-            in_memory: false,
-            cached_parse: OnceLock::new(),
-            table_layouts: Mutex::default(),
-            compression: None,
-            durability: Durability::Atomic,
-            dirty: AtomicBool::new(false),
-        };
+        let file = FitsFile::new(storage, path.to_path_buf(), FileOpenMode::ReadOnly);
         // As cfitsio does, fail to open a file that isn't FITS.
         let mut first = [0u8; 8];
         if file.byte_len() < crate::BLOCK_SIZE {
@@ -259,31 +244,58 @@ impl FitsFile {
         }
         match &file.storage {
             // A cached index is checked when an HDU is first used.
-            Storage::Disk { cached: None, .. } => {
-                file.walked()?;
+            Storage::Disk {
+                index: Some(index), ..
+            } => {
+                if index.cached.is_none() {
+                    file.walked()?;
+                }
             }
-            Storage::Disk { .. } => {}
-            Storage::Memory(_) => {
+            _ => {
                 file.parsed()?;
             }
         }
         Ok(file)
     }
 
-    /// The HDUs of a file on disk, from walking its headers, skimming each,
-    /// once since it was opened. The walk is cached for later opens. Fails
-    /// as parsing the headers would.
+    /// Whether another handle in this process has changed the file's headers
+    /// in place since this one was opened, so that its parse of them may no
+    /// longer be right. A read-only file read into memory whole is still as
+    /// it was.
+    fn changed_elsewhere(&self) -> bool {
+        match &self.storage {
+            Storage::Memory(_) => false,
+            Storage::Disk { file, .. } => {
+                file.headers_changed_elsewhere() && self.storage.in_memory().is_none()
+            }
+        }
+    }
+
+    /// Fail if [`FitsFile::changed_elsewhere`].
+    fn check_current(&self) -> Result<()> {
+        if self.changed_elsewhere() {
+            return Err(Error::Message(format!(
+                "{}: its headers were changed in place through another handle after the file was \
+                 opened; open it again",
+                self.filename.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The HDUs of a read-only file on disk, from walking its headers,
+    /// skimming each, once since it was opened. The walk is cached for later
+    /// opens. Fails as parsing the headers would.
     fn walked(&self) -> Result<&DiskHeaders> {
         let Storage::Disk {
             file,
-            len,
-            headers,
-            key,
+            index: Some(index),
             ..
         } = &self.storage
         else {
-            unreachable!("only files on disk are walked")
+            unreachable!("only read-only files on disk are walked")
         };
+        let headers = &index.headers;
         if let Some(found) = headers.get() {
             return Ok(found);
         }
@@ -291,10 +303,11 @@ impl FitsFile {
         // cache block: a file reopened for every read of one of many HDUs
         // would otherwise read 64 KiB per header to see 2880 bytes.
         let spans: Index =
-            crate::hdu::scan_fits_headers(*len, |offset, buf| file.read_sparse_at(offset, buf))?
+            crate::hdu::scan_fits_headers(file.len(), |at, buf| file.read_sparse_at(at, buf))?
                 .into();
-        if let Some(key) = key {
-            hdu_index::insert(*key, spans.clone());
+        self.check_current()?;
+        if let Some(key) = index.key {
+            hdu_index::insert(key, spans.clone());
         }
         // A concurrent caller may have set them first; either is the file's.
         let _ = headers.set(DiskHeaders::new(spans));
@@ -309,7 +322,8 @@ impl FitsFile {
         index: usize,
     ) -> Result<Option<&'a crate::hdu::Hdu>> {
         let slot = &headers.hdus[index];
-        if let Some(hdu) = slot.get() {
+        // A header changed elsewhere is checked again each time.
+        if let Some(hdu) = slot.get().filter(|_| !self.changed_elsewhere()) {
             return Ok(Some(hdu));
         }
         let span = &headers.spans[index];
@@ -336,12 +350,12 @@ impl FitsFile {
     /// such HDU: then the file is walked again.
     pub(crate) fn hdu_if_any(&self, index: usize) -> Result<Option<&crate::hdu::Hdu>> {
         let Storage::Disk {
-            headers, cached, ..
+            index: Some(found), ..
         } = &self.storage
         else {
             return Ok(self.parsed()?.get(index));
         };
-        if let (None, Some(cached)) = (headers.get(), cached) {
+        if let (None, Some(cached)) = (found.headers.get(), &found.cached) {
             if index < cached.spans.len() {
                 if let Some(hdu) = self.parsed_hdu(cached, index)? {
                     return Ok(Some(hdu));
@@ -350,6 +364,7 @@ impl FitsFile {
         }
         let walked = self.walked()?;
         if index >= walked.spans.len() {
+            self.check_current()?;
             return Ok(None);
         }
         self.parsed_hdu(walked, index)?.map(Some).ok_or_else(|| {
@@ -367,29 +382,107 @@ impl FitsFile {
             .ok_or_else(|| Error::status(sys::END_OF_FILE))
     }
 
-    /// Open an existing FITS file for editing.
+    /// Open an existing FITS file for editing, safely: the file on disk is
+    /// always whole.
+    ///
+    /// The whole file is read into memory and edited there, and each save
+    /// (`flush`, or drop) replaces the file atomically. A crash, a full disk
+    /// or an error partway leaves the file as it was last saved, and other
+    /// readers never see it half changed. The price is the memory for the
+    /// whole file, and reading and rewriting all of it however small the
+    /// change. When that is too much, such as for changing a key in a file of
+    /// gigabytes, or a file that doesn't fit in memory, use
+    /// [`FitsFile::edit_in_place`], which gives up that safety.
     ///
     /// A gzip-compressed file is refused, as cfitsio refuses it: saving would
     /// replace it with uncompressed bytes. Decompress it first to edit it.
     pub fn edit<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let data = std::fs::read(path.as_ref()).map_err(|_| Error::status(sys::FILE_NOT_OPENED))?;
+        let path = path.as_ref();
+        let data = std::fs::read(path).map_err(|_| Error::status(sys::FILE_NOT_OPENED))?;
         if crate::gzip::is_gzip(&data) {
             return Err(Error::Message(format!(
                 "{} is gzip-compressed and can only be opened read-only",
-                path.as_ref().display()
+                path.display()
             )));
         }
-        Ok(FitsFile {
-            storage: Storage::Memory(data),
-            filename: path.as_ref().to_path_buf(),
-            mode: FileOpenMode::ReadWrite,
-            in_memory: false,
-            cached_parse: OnceLock::new(),
-            table_layouts: Mutex::default(),
-            compression: None,
-            durability: Durability::Atomic,
-            dirty: AtomicBool::new(false),
-        })
+        Ok(FitsFile::new(
+            Storage::Memory(data),
+            path.to_path_buf(),
+            FileOpenMode::ReadWrite,
+        ))
+    }
+
+    /// Open an existing FITS file for editing where it is on disk, as cfitsio
+    /// does: fast and in little memory, but **a crash can corrupt the file**.
+    ///
+    /// Every operation works as on a file opened with [`FitsFile::edit`], and
+    /// leaves the same bytes in the file. But each change is written to the
+    /// file itself before the call making it returns, and only what changes is
+    /// written, about 1 MiB of it held in memory at a time. Changing a key
+    /// writes its card. Writing pixels or rows writes them. Adding an HDU
+    /// or rows at the end of the file writes just those.
+    ///
+    /// **This is not atomic.** If the program or the machine crashes, the disk
+    /// fills up or a write fails partway through a change, the file can be
+    /// left corrupt, with nothing to restore it from. Other programs, and
+    /// other handles in this one, can see a change half made. Nothing is
+    /// undone if the file is dropped without a `flush`. Use
+    /// [`FitsFile::edit`] unless the file is too large for it, or can be made
+    /// again if it is lost.
+    ///
+    /// Two kinds of change also move everything after them in the file, and
+    /// take time to match: filling a header past its last 2880-byte block (or
+    /// emptying one), and growing a table past its last block, in any HDU but
+    /// the last. A crash while the file is moved is the most likely to corrupt
+    /// it.
+    ///
+    /// The file stays the same file: symbolic links to it are followed, and
+    /// its hard links and permissions kept. Changes reach the operating
+    /// system, so they survive the program crashing, but are only fsynced by
+    /// a [`flush`](FitsFile::flush) or drop when the file is
+    /// [durable](FitsFile::set_durable).
+    ///
+    /// Use one handle at a time to change a file. Handles opened earlier in
+    /// this process, by [`FitsFile::open`] or here, read pixels and rows as
+    /// they now are, but once another handle has changed a header, an HDU
+    /// whose header or place in the file has changed is an error to use (on
+    /// Unix): open the file again.
+    ///
+    /// Fails with `FILE_NOT_OPENED`, as cfitsio does, if the file can't be
+    /// opened for writing. A gzip-compressed file is refused: it can't be
+    /// changed in place.
+    pub fn edit_in_place<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref();
+        let not_opened = |_| Error::status(sys::FILE_NOT_OPENED);
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(not_opened)?;
+        let meta = file.metadata().map_err(not_opened)?;
+        if !meta.is_file() {
+            return Err(Error::status(sys::FILE_NOT_OPENED));
+        }
+        let mut magic = [0u8; 2];
+        if file.read_exact(&mut magic).is_ok() && crate::gzip::is_gzip(&magic) {
+            return Err(Error::Message(format!(
+                "{} is gzip-compressed, so it can't be edited in place: decompress it first, \
+                 then use `edit_in_place` or `edit`",
+                path.display()
+            )));
+        }
+        Ok(FitsFile::new(
+            Storage::in_place(file, &meta),
+            path.to_path_buf(),
+            FileOpenMode::ReadWrite,
+        ))
+    }
+
+    /// Whether changes are written to the file on disk as they are made: it
+    /// was opened with [`FitsFile::edit_in_place`], or created with
+    /// [`NewFitsFile::in_place`].
+    pub fn is_in_place(&self) -> bool {
+        self.storage.is_in_place()
     }
 
     /// Open FITS data that is already in memory, such as an upload, a network
@@ -399,17 +492,8 @@ impl FitsFile {
     /// data is parsed immediately, so bytes that are not a valid FITS file are
     /// rejected here rather than on first use.
     pub fn from_bytes(data: impl Into<Vec<u8>>) -> Result<Self> {
-        let file = FitsFile {
-            storage: Storage::Memory(gunzip_if_compressed(data.into())?),
-            filename: PathBuf::new(),
-            mode: FileOpenMode::ReadOnly,
-            in_memory: true,
-            cached_parse: OnceLock::new(),
-            table_layouts: Mutex::default(),
-            compression: None,
-            durability: Durability::Atomic,
-            dirty: AtomicBool::new(false),
-        };
+        let data = gunzip_if_compressed(data.into())?;
+        let file = Self::new_in_memory(data, FileOpenMode::ReadOnly);
         file.parsed()?;
         Ok(file)
     }
@@ -420,7 +504,7 @@ impl FitsFile {
     /// with the usual methods and take the result with [`FitsFile::into_bytes`];
     /// `flush` and `Drop` never write it to disk.
     pub fn create_in_memory() -> Result<Self> {
-        Self::new_in_memory(primary_hdu_bytes(None)?)
+        Self::create_in_memory_as(None)
     }
 
     /// Create a new, writable in-memory FITS file whose primary HDU is an image
@@ -429,30 +513,35 @@ impl FitsFile {
     ///
     /// Write its pixels through [`FitsFile::primary_hdu`].
     pub fn create_in_memory_with_custom_primary(desc: &ImageDescription) -> Result<Self> {
-        Self::new_in_memory(primary_hdu_bytes(Some(desc))?)
+        Self::create_in_memory_as(Some(desc))
     }
 
-    fn new_in_memory(data: Vec<u8>) -> Result<Self> {
-        Ok(FitsFile {
-            storage: Storage::Memory(data),
-            filename: PathBuf::new(),
-            mode: FileOpenMode::ReadWrite,
-            in_memory: true,
-            cached_parse: OnceLock::new(),
-            table_layouts: Mutex::default(),
-            compression: None,
-            durability: Durability::Atomic,
-            dirty: AtomicBool::new(false),
-        })
+    fn create_in_memory_as(desc: Option<&ImageDescription>) -> Result<Self> {
+        let (header, data_len) = primary_hdu_header(desc)?;
+        let mut file = Self::new_in_memory(Vec::new(), FileOpenMode::ReadWrite);
+        file.append_hdu(&header, data_len)?;
+        Ok(file)
+    }
+
+    fn new_in_memory(data: Vec<u8>, mode: FileOpenMode) -> Self {
+        let mut file = FitsFile::new(Storage::Memory(data), PathBuf::new(), mode);
+        file.in_memory = true;
+        file
     }
 
     /// Return the cached parse of the FITS data, parsing if needed.
     pub fn parsed(&self) -> Result<&crate::hdu::FitsData> {
+        self.check_current()?;
         if let Some(cached) = self.cached_parse.get() {
             return Ok(cached);
         }
         let parsed = match &self.storage {
             Storage::Memory(data) => crate::hdu::parse_fits(data)?,
+            Storage::Disk {
+                file, index: None, ..
+            } => {
+                crate::hdu::parse_fits_headers(file.len(), |at, buf| file.read_sparse_at(at, buf))?
+            }
             Storage::Disk { .. } => {
                 let count = self.walked()?.spans.len();
                 crate::hdu::FitsData {
@@ -471,13 +560,17 @@ impl FitsFile {
             .expect("cache is populated immediately above"))
     }
 
-    /// Invalidate the cached parse (called after data mutations).
+    /// Invalidate the cached parse (called after changes it can't be updated
+    /// to match).
     fn invalidate_cache(&mut self) {
         self.cached_parse.take();
+        self.layouts_mut().clear();
+    }
+
+    fn layouts_mut(&mut self) -> &mut HashMap<usize, Arc<TableLayout>> {
         self.table_layouts
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
-            .clear();
     }
 
     /// Table HDU `idx`'s column layout, parsed the first time it's needed
@@ -511,6 +604,7 @@ impl FitsFile {
             image_description: None,
             overwrite: false,
             durable: false,
+            in_place: false,
         }
     }
 
@@ -530,8 +624,12 @@ impl FitsFile {
     /// walked again for this, as the count rests on every header.
     pub fn num_hdus(&self) -> Result<usize> {
         match &self.storage {
-            Storage::Disk { .. } => Ok(self.walked()?.spans.len()),
-            Storage::Memory(_) => Ok(self.parsed()?.len()),
+            Storage::Disk { index: Some(_), .. } => {
+                let count = self.walked()?.spans.len();
+                self.check_current()?;
+                Ok(count)
+            }
+            _ => Ok(self.parsed()?.len()),
         }
     }
 
@@ -557,11 +655,47 @@ impl FitsFile {
             &super::hdu::row_major(desc.dimensions),
         )?;
         let extname = extname.into();
-        append_image_hdu(self.bytes_mut()?, cards, &extname, desc)?;
+        let (header, data_len) = image_hdu_header(cards, &extname, desc)?;
+        self.append_hdu(&header, data_len)?;
+        self.last_hdu()
+    }
 
-        let fits_data = self.parsed()?;
-        let idx = fits_data.len() - 1;
-        FitsHdu::at(self, idx)
+    fn last_hdu(&self) -> Result<FitsHdu> {
+        FitsHdu::at(self, self.num_hdus()? - 1)
+    }
+
+    /// Add an HDU with `header` and a zeroed data unit of `data_len` bytes,
+    /// padded, at the end of the file.
+    fn append_hdu(&mut self, header: &[u8], data_len: usize) -> Result<()> {
+        self.check_current()?;
+        self.dirty.store(true, Ordering::Relaxed);
+        let start = self.storage.len();
+        let end = start + header.len() + padded_byte_len(data_len);
+        // The data unit first, so that a file never ends in a header without
+        // its data.
+        let appended = self
+            .storage
+            .set_len(end)
+            .and_then(|()| self.storage.write_at(start, header));
+        if appended.is_err() {
+            let _ = self.storage.set_len(start);
+        }
+        self.headers_changed();
+
+        let end_of = |hdu: &crate::hdu::Hdu| hdu.data_start + padded_byte_len(hdu.data_len);
+        let hdu = crate::hdu::hdu_of_header(header, start, start == 0);
+        match (self.cached_parse.get_mut(), hdu) {
+            // The file ended where its last HDU did, so the new one is next.
+            (Some(parsed), Some(hdu))
+                if appended.is_ok()
+                    && parsed.hdus.last().map(end_of) == Some(start)
+                    && end_of(&hdu) == end =>
+            {
+                parsed.hdus.push(hdu);
+            }
+            _ => self.invalidate_cache(),
+        }
+        appended
     }
 
     /// Create an empty binary table extension called `extname` with
@@ -595,13 +729,8 @@ impl FitsFile {
         };
         cards.push(extname_card);
 
-        let header_bytes = crate::header::serialize_header(&cards)?;
-        self.bytes_mut()?.extend_from_slice(&header_bytes);
-
-        self.invalidate_cache();
-        let fits_data = self.parsed()?;
-        let idx = fits_data.len() - 1;
-        FitsHdu::at(self, idx)
+        self.append_hdu(&crate::header::serialize_header(&cards)?, 0)?;
+        self.last_hdu()
     }
 
     /// Create a new ASCII table extension HDU.
@@ -620,29 +749,24 @@ impl FitsFile {
         };
         cards.push(extname_card);
 
-        let header_bytes = crate::header::serialize_header(&cards)?;
-        self.bytes_mut()?.extend_from_slice(&header_bytes);
-
-        self.invalidate_cache();
-        let fits_data = self.parsed()?;
-        let idx = fits_data.len() - 1;
-        FitsHdu::at(self, idx)
+        self.append_hdu(&crate::header::serialize_header(&cards)?, 0)?;
+        self.last_hdu()
     }
 
     /// Return the file's FITS bytes.
     ///
-    /// For a file opened with [`FitsFile::open`], the first call reads the
-    /// whole file into memory.
+    /// For a file opened with [`FitsFile::open`] or
+    /// [`FitsFile::edit_in_place`], the first call reads the whole file into
+    /// memory. A file edited in place drops them when it is next written to.
     pub fn data(&self) -> Result<&[u8]> {
         match &self.storage {
             Storage::Memory(data) => Ok(data),
-            Storage::Disk {
-                file, len, loaded, ..
-            } => {
+            Storage::Disk { file, loaded, .. } => {
                 if let Some(data) = loaded.get() {
                     return Ok(data);
                 }
-                let mut data = vec![0u8; *len];
+                self.check_current()?;
+                let mut data = vec![0u8; file.len()];
                 file.read_at(0, &mut data)?;
                 // A concurrent caller may have loaded it first; keep either.
                 Ok(loaded.get_or_init(|| data))
@@ -651,41 +775,21 @@ impl FitsFile {
     }
 
     /// The length of the file in bytes.
-    fn byte_len(&self) -> usize {
-        match &self.storage {
-            Storage::Memory(data) => data.len(),
-            Storage::Disk { len, .. } => *len,
-        }
+    pub(crate) fn byte_len(&self) -> usize {
+        self.storage.len()
     }
 
     /// Fill `buf` with the file's bytes from `offset`, reading from disk only
     /// what is asked for.
     pub(crate) fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<()> {
-        self.read_bytes(offset, buf, false)
+        self.storage.read_at(offset, buf, false)
     }
 
     /// [`FitsFile::read_at`] for a small read whose neighbours won't be
     /// read soon: from disk, only those bytes are read (see
     /// [`DiskFile::read_sparse_at`]).
     pub(crate) fn read_sparse_at(&self, offset: usize, buf: &mut [u8]) -> Result<()> {
-        self.read_bytes(offset, buf, true)
-    }
-
-    fn read_bytes(&self, offset: usize, buf: &mut [u8], sparse: bool) -> Result<()> {
-        let data = match &self.storage {
-            Storage::Memory(data) => data,
-            Storage::Disk { file, loaded, .. } => match loaded.get() {
-                Some(data) => data,
-                None if sparse => return Ok(file.read_sparse_at(offset, buf)?),
-                None => return Ok(file.read_at(offset, buf)?),
-            },
-        };
-        let bytes = offset
-            .checked_add(buf.len())
-            .and_then(|end| data.get(offset..end))
-            .ok_or(crate::Error::UnexpectedEof)?;
-        buf.copy_from_slice(bytes);
-        Ok(())
+        self.storage.read_at(offset, buf, true)
     }
 
     /// The bytes holding `hdu`'s data unit, and `hdu` with its offsets into
@@ -702,14 +806,10 @@ impl FitsFile {
         &'a self,
         hdu: &'a crate::hdu::Hdu,
     ) -> Result<(Cow<'a, [u8]>, Cow<'a, crate::hdu::Hdu>)> {
-        let in_memory = match &self.storage {
-            Storage::Memory(data) => Some(data.as_slice()),
-            Storage::Disk { loaded, .. } => loaded.get().map(Vec::as_slice),
-        };
-        if let Some(data) = in_memory {
+        if let Some(data) = self.storage.in_memory() {
             return Ok((Cow::Borrowed(data), Cow::Borrowed(hdu)));
         }
-        let padded = crate::block::padded_byte_len(hdu.data_len);
+        let padded = padded_byte_len(hdu.data_len);
         let len = padded.min(self.byte_len().saturating_sub(hdu.data_start));
         let mut data = vec![0u8; len.max(hdu.data_len)];
         self.read_at(hdu.data_start, &mut data)?;
@@ -717,6 +817,17 @@ impl FitsFile {
         local.header_start = 0;
         local.data_start = 0;
         Ok((Cow::Owned(data), Cow::Owned(local)))
+    }
+
+    /// How many bytes this handle has read from the file on disk and written
+    /// to it.
+    #[cfg(test)]
+    pub(crate) fn moved(&self) -> (u64, u64) {
+        let Storage::Disk { file, .. } = &self.storage else {
+            panic!("a file on disk")
+        };
+        let load = |count: &std::sync::atomic::AtomicU64| count.load(Ordering::SeqCst);
+        (load(&file.moved.read), load(&file.moved.written))
     }
 
     /// Whether the whole file is in memory.
@@ -728,79 +839,110 @@ impl FitsFile {
         }
     }
 
-    /// Replace the in-memory FITS bytes (used by write operations).
+    /// Replace the file's FITS bytes with `data`.
+    ///
+    /// For a file edited in place, that writes `data` to the file, whose
+    /// length becomes `data`'s. An error doing so is returned by the next
+    /// [`flush`](FitsFile::flush).
     pub fn set_data(&mut self, data: Vec<u8>) {
-        self.storage = Storage::Memory(data);
         self.invalidate_cache();
         self.dirty.store(true, Ordering::Relaxed);
-    }
-
-    /// The whole file in memory, to change it, reading it in first if needed.
-    fn bytes_mut(&mut self) -> Result<&mut Vec<u8>> {
-        self.invalidate_cache();
-        self.loaded_mut()
-    }
-
-    /// The whole file in memory, as [`FitsFile::bytes_mut`], but keeping
-    /// the parse: the caller keeps it up to date.
-    fn loaded_mut(&mut self) -> Result<&mut Vec<u8>> {
-        if let Storage::Disk { .. } = self.storage {
-            let data = self.data()?.to_vec();
+        if !self.storage.is_in_place() {
             self.storage = Storage::Memory(data);
+            return;
         }
-        self.dirty.store(true, Ordering::Relaxed);
-        match &mut self.storage {
-            Storage::Memory(data) => Ok(data),
-            Storage::Disk { .. } => unreachable!("loaded into memory above"),
+        let written = self
+            .storage
+            .set_len(data.len())
+            .and_then(|()| self.storage.write_at(0, &data));
+        self.headers_changed();
+        if let Err(e) = written {
+            *self
+                .unreported
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner) = Some(e);
         }
     }
 
-    /// The whole file in memory and its parse, for a change that updates
-    /// the parse to match itself, such as appending table rows, rather than
-    /// having the whole file parsed again.
-    pub(crate) fn bytes_and_parse_mut(
+    /// Change bytes within a data unit, moving nothing, with `change`, as
+    /// [`Storage::edit_bytes`] does. Headers stay as they are, so the parse
+    /// of them is kept.
+    pub(crate) fn edit_bytes(
         &mut self,
-    ) -> Result<(&mut Vec<u8>, &mut crate::hdu::FitsData)> {
-        self.parsed()?;
-        self.loaded_mut()?;
-        let Storage::Memory(data) = &mut self.storage else {
-            unreachable!("loaded into memory above")
-        };
-        let parsed = self
-            .cached_parse
-            .get_mut()
-            .expect("parsed above, and loading keeps the parse");
-        Ok((data, parsed))
-    }
-
-    /// Replace the bytes in `range` with `bytes`, moving what follows only if
-    /// the length changes.
-    pub(crate) fn replace_bytes(
-        &mut self,
-        range: std::ops::Range<usize>,
-        bytes: &[u8],
+        range: Range<usize>,
+        old: Old,
+        change: impl Fn(&mut [u8]) -> Result<()>,
     ) -> Result<()> {
+        self.dirty.store(true, Ordering::Relaxed);
+        self.storage.edit_bytes(range, old, change)
+    }
+
+    /// Change headers and where HDUs lie with `change`, which updates the
+    /// parse it is given to match, so that the file isn't parsed again.
+    pub(crate) fn change_layout(
+        &mut self,
+        change: impl FnOnce(&mut Storage, &mut crate::hdu::FitsData) -> Result<()>,
+    ) -> Result<()> {
+        self.parsed()?;
+        self.dirty.store(true, Ordering::Relaxed);
+        let parsed = self.cached_parse.get_mut().expect("parsed above");
+        let changed = change(&mut self.storage, parsed);
+        self.headers_changed();
+        if changed.is_err() {
+            self.invalidate_cache();
+        }
+        changed
+    }
+
+    /// Tell this process's other handles to a file edited in place that its
+    /// headers have changed.
+    fn headers_changed(&self) {
+        if let Storage::Disk { file, .. } = &self.storage {
+            file.headers_changed();
+        }
+    }
+
+    /// Replace HDU `idx`'s header with `header`, whole blocks of it, moving
+    /// what follows if it takes more or fewer.
+    pub(crate) fn replace_header(&mut self, idx: usize, header: &[u8]) -> Result<()> {
+        let hdu = self.hdu_at(idx)?;
+        let (start, old_end, data_len) = (hdu.header_start, hdu.data_start, hdu.data_len);
+        let old = self.storage.bytes(start..old_end)?;
         // Rewriting bytes with the same bytes, such as setting a key to the
         // value it has, changes nothing, so the file stays unchanged.
-        if let Storage::Memory(data) = &self.storage {
-            if data.get(range.clone()) == Some(bytes) {
-                return Ok(());
-            }
+        if *old == *header {
+            return Ok(());
         }
-        let data = self.bytes_mut()?;
-        if range.len() == bytes.len() {
-            data[range].copy_from_slice(bytes);
+        let same_len = old.len() == header.len();
+        let differs = |(old, new): (&u8, &u8)| old != new;
+        let first = old.iter().zip(header).position(differs).unwrap_or(0);
+        let last = old.iter().zip(header).rposition(differs).unwrap_or(0);
+        drop(old);
+        self.dirty.store(true, Ordering::Relaxed);
+        let written = if same_len {
+            self.storage.write_at(start + first, &header[first..=last])
         } else {
-            data.splice(range, bytes.iter().copied());
-        }
-        Ok(())
-    }
+            self.storage
+                .shift_tail(old_end, start + header.len())
+                .and_then(|()| self.storage.write_at(start, header))
+        };
+        self.headers_changed();
 
-    /// Mutable access to the FITS bytes, for writes within data units that
-    /// change bytes in place without moving anything. Headers stay as they
-    /// are, so the parse of them is kept.
-    pub(crate) fn data_mut(&mut self) -> Result<&mut [u8]> {
-        Ok(self.loaded_mut()?)
+        let hdu = crate::hdu::hdu_of_header(header, start, idx == 0)
+            .filter(|hdu| written.is_ok() && hdu.data_len == data_len);
+        match (self.cached_parse.get_mut(), hdu) {
+            // The data unit is as long as it was, so what follows only moved.
+            (Some(parsed), Some(hdu)) => {
+                for later in &mut parsed.hdus[idx + 1..] {
+                    later.header_start = later.header_start - old_end + hdu.data_start;
+                    later.data_start = later.data_start - old_end + hdu.data_start;
+                }
+                parsed.hdus[idx] = hdu;
+                self.layouts_mut().remove(&idx);
+            }
+            _ => self.invalidate_cache(),
+        }
+        written
     }
 
     /// Save the file to disk if it was opened for writing from a path and
@@ -811,7 +953,31 @@ impl FitsFile {
     /// The file is replaced atomically with [`crate::io::write_atomic_with`],
     /// so a failed or interrupted flush leaves the previous file intact. It
     /// isn't fsynced unless the file is [durable](FitsFile::set_durable).
+    ///
+    /// A file edited in place is already written, so this only fsyncs it, if
+    /// it is durable.
     pub fn flush(&self) -> Result<()> {
+        if let Storage::Disk {
+            file, index: None, ..
+        } = &self.storage
+        {
+            let unreported = self
+                .unreported
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(e) = unreported {
+                return Err(e);
+            }
+            if self.durable() && self.dirty.load(Ordering::Relaxed) {
+                file.sync()?;
+                if self.new_in_place {
+                    sync_dir_of(&self.filename)?;
+                }
+                self.dirty.store(false, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
         if self.mode == FileOpenMode::ReadWrite
             && !self.in_memory
             && self.dirty.load(Ordering::Relaxed)
@@ -833,6 +999,12 @@ impl FitsFile {
     /// OS crash the latest save may be lost. With `durable` set, each save
     /// also fsyncs the file and its directory ([`Durability::Durable`]),
     /// which costs two fsyncs per save.
+    ///
+    /// A file edited in place is written as it is changed, never atomically.
+    /// With `durable` set, each flush, and drop, fsyncs it (and a new file's
+    /// directory) if it has changed: what was written before a flush then
+    /// survives a crash, but a crash during later changes can still corrupt
+    /// the file.
     pub fn set_durable(&mut self, durable: bool) {
         self.durability = match durable {
             true => Durability::Durable,
@@ -865,7 +1037,11 @@ impl FitsFile {
         if self.compression.is_some() {
             return Ok(self.saved_bytes()?.into_owned());
         }
-        Ok(std::mem::take(self.bytes_mut()?))
+        self.data()?;
+        Ok(match &mut self.storage {
+            Storage::Memory(data) => std::mem::take(data),
+            Storage::Disk { loaded, .. } => loaded.take().expect("read above"),
+        })
     }
 
     /// Return the file path. Empty for an in-memory file.
@@ -920,6 +1096,33 @@ impl<'a> NewFitsFile<'a> {
         self
     }
 
+    /// Build the file on disk as it is written, rather than in memory: the
+    /// file can be larger than memory, but **a crash can leave it corrupt**.
+    ///
+    /// Without this, the new file is held in memory whole and saved
+    /// atomically, when flushed or dropped: other readers see nothing of it
+    /// before then, and an interrupted program leaves an empty file, or the
+    /// old one if it is overwriting. With it, each change is written to the
+    /// file as it is made, as for [`FitsFile::edit_in_place`], which says what
+    /// that means. The finished file is the same either way. Use this for files
+    /// too large to hold in memory, such as a cube written a plane at a
+    /// time.
+    ///
+    /// With [`NewFitsFile::overwrite`], the old file's contents are **gone as
+    /// soon as the new one is opened**, not when it is saved: the same file is
+    /// emptied and written again, keeping its links and permissions.
+    ///
+    /// The space for an image is only taken up as its pixels are written, on
+    /// filesystems that have sparse files, so a full disk may fail a write
+    /// rather than the creation of the image.
+    ///
+    /// A `[compress …]` spec after the file name is refused: the images of
+    /// such a file are compressed when it is saved whole.
+    pub fn in_place(mut self) -> Self {
+        self.in_place = true;
+        self
+    }
+
     /// Finalize creation: start the file with a primary HDU (minimal unless
     /// [`NewFitsFile::with_custom_primary`] was given) and return an open `FitsFile`.
     ///
@@ -927,50 +1130,65 @@ impl<'a> NewFitsFile<'a> {
     /// when it is flushed or dropped, so the image isn't written twice. Until
     /// then a new file is empty, and with [`NewFitsFile::overwrite`] an
     /// existing file keeps its old contents. Each save replaces the file
-    /// atomically.
+    /// atomically. The new file is held in memory whole; for one too large
+    /// for that, see [`NewFitsFile::in_place`].
     pub fn open(self) -> Result<FitsFile> {
-        let data = primary_hdu_bytes(self.image_description.as_ref())?;
+        let (header, data_len) = primary_hdu_header(self.image_description.as_ref())?;
         let (path, compression) = super::compression::split_path(&self.path)?;
-
-        if !(self.overwrite && path.exists()) {
-            let created = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path);
-            match created {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(Error::ExistingFile(path.to_string_lossy().into_owned()))
-                }
-                Err(_) => return Err(Error::status(sys::FILE_NOT_CREATED)),
-            }
+        if self.in_place && compression.is_some() {
+            return Err(Error::Message(format!(
+                "{}: a `[compress …]` file can't be created in place, as its images are \
+                 compressed when it is saved whole: use `create` without `in_place`",
+                self.path.display()
+            )));
         }
 
-        Ok(FitsFile {
-            storage: Storage::Memory(data),
-            filename: path,
-            mode: FileOpenMode::ReadWrite,
-            in_memory: false,
-            cached_parse: OnceLock::new(),
-            table_layouts: Mutex::default(),
-            compression,
-            durability: match self.durable {
-                true => Durability::Durable,
-                false => Durability::Atomic,
-            },
-            // Not on disk yet: the first save writes it.
-            dirty: AtomicBool::new(true),
-        })
+        let overwriting = self.overwrite && path.exists();
+        let created = match overwriting {
+            // Kept as it is until the save.
+            true if !self.in_place => None,
+            _ => {
+                let mut options = std::fs::OpenOptions::new();
+                options.read(self.in_place).write(true);
+                match overwriting {
+                    true => options.truncate(true),
+                    false => options.create_new(true),
+                };
+                match options.open(&path) {
+                    Ok(file) => Some(file),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(Error::ExistingFile(path.to_string_lossy().into_owned()))
+                    }
+                    Err(_) => return Err(Error::status(sys::FILE_NOT_CREATED)),
+                }
+            }
+        };
+        let storage = match created.filter(|_| self.in_place) {
+            Some(file) => {
+                let meta = file.metadata()?;
+                Storage::in_place(file, &meta)
+            }
+            None => Storage::Memory(Vec::new()),
+        };
+
+        let mut file = FitsFile::new(storage, path, FileOpenMode::ReadWrite);
+        file.compression = compression;
+        file.set_durable(self.durable);
+        file.new_in_place = self.in_place && !overwriting;
+        // In memory, this leaves it to be written by the first save.
+        file.append_hdu(&header, data_len)?;
+        Ok(file)
     }
 }
 
-/// The bytes of a new primary HDU: minimal when `desc` is `None`, otherwise an
-/// image named `_PRIMARY` (as rust-fitsio names it) with zeroed pixels.
-fn primary_hdu_bytes(desc: Option<&ImageDescription>) -> Result<Vec<u8>> {
+/// The header of a new primary HDU, and the length of its data unit: minimal
+/// when `desc` is `None`, otherwise an image named `_PRIMARY` (as rust-fitsio
+/// names it).
+fn primary_hdu_header(desc: Option<&ImageDescription>) -> Result<(Vec<u8>, usize)> {
     match desc {
         None => {
             let cards = cfitsio_primary_cards(8, &[])?;
-            Ok(crate::header::serialize_header(&cards)?)
+            Ok((crate::header::serialize_header(&cards)?, 0))
         }
         Some(desc) => {
             // `dimensions` are row-major, as in `fitsio`; FITS lists NAXIS1 first.
@@ -978,9 +1196,7 @@ fn primary_hdu_bytes(desc: Option<&ImageDescription>) -> Result<Vec<u8>> {
                 desc.data_type.to_bitpix(),
                 &super::hdu::row_major(desc.dimensions),
             )?;
-            let mut bytes = Vec::new();
-            append_image_hdu(&mut bytes, cards, "_PRIMARY", desc)?;
-            Ok(bytes)
+            image_hdu_header(cards, "_PRIMARY", desc)
         }
     }
 }
@@ -1077,14 +1293,14 @@ fn commented_card(
     Ok(card)
 }
 
-/// Finish an image HDU from its structural `cards`: add the unsigned-type
-/// scaling and `EXTNAME`, then append it to `out` with a zeroed data unit.
-fn append_image_hdu(
-    out: &mut Vec<u8>,
+/// Finish an image HDU's header from its structural `cards`, adding the
+/// unsigned-type scaling and `EXTNAME`. Returns it and the length of the
+/// image's data unit.
+fn image_hdu_header(
     mut cards: Vec<crate::header::Card>,
     extname: &str,
     desc: &ImageDescription,
-) -> Result<()> {
+) -> Result<(Vec<u8>, usize)> {
     // For unsigned pixel types, record the cfitsio storage convention
     // (signed BITPIX offset by BZERO) so readers recover unsigned values.
     if let Some(bzero) = desc.data_type.unsigned_bzero() {
@@ -1112,16 +1328,15 @@ fn append_image_hdu(
         comment: None,
     });
 
-    out.extend_from_slice(&crate::header::serialize_header(&cards)?);
+    let header = crate::header::serialize_header(&cards)?;
 
     // NAXIS = 0 means no data unit, not the empty product's one pixel.
     let pixels = match desc.dimensions {
         [] => 0,
         dims => dims.iter().product::<usize>(),
     };
-    let data_bytes = pixels * ((desc.data_type.to_bitpix().unsigned_abs() as usize) / 8);
-    out.resize(out.len() + crate::block::padded_byte_len(data_bytes), 0u8);
-    Ok(())
+    let data_len = pixels * ((desc.data_type.to_bitpix().unsigned_abs() as usize) / 8);
+    Ok((header, data_len))
 }
 
 /// `fitsio`'s status for a write to a read-only file. Not a cfitsio status:
@@ -1833,6 +2048,15 @@ mod tests {
         }
     }
 
+    fn index_of(f: &FitsFile) -> &DiskIndex {
+        match &f.storage {
+            Storage::Disk {
+                index: Some(index), ..
+            } => index,
+            _ => panic!("a read-only file on disk"),
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn reopening_reuses_the_index_until_a_header_changes() {
@@ -1842,22 +2066,16 @@ mod tests {
 
         // A file modified just now isn't cached.
         let f = FitsFile::open(&path).unwrap();
-        assert!(matches!(f.storage, Storage::Disk { cached: None, .. }));
+        assert!(index_of(&f).cached.is_none());
         drop(f);
         let f = FitsFile::open(&path).unwrap();
-        assert!(matches!(f.storage, Storage::Disk { cached: None, .. }));
+        assert!(index_of(&f).cached.is_none());
         drop(f);
 
         set_modified(&path, an_hour_ago());
         drop(FitsFile::open(&path).unwrap());
         let f = FitsFile::open(&path).unwrap();
-        assert!(matches!(
-            f.storage,
-            Storage::Disk {
-                cached: Some(_),
-                ..
-            }
-        ));
+        assert!(index_of(&f).cached.is_some());
         assert_eq!(shape(&f, 1), [5, 7]);
         assert_eq!(f.hdu("B").unwrap().read_image::<Vec<u16>>(&f).unwrap(), b);
         drop(f);
@@ -1884,13 +2102,7 @@ mod tests {
         drop(file);
 
         let f = FitsFile::open(&path).unwrap();
-        assert!(matches!(
-            f.storage,
-            Storage::Disk {
-                cached: Some(_),
-                ..
-            }
-        ));
+        assert!(index_of(&f).cached.is_some());
         // By name, the primary HDU matches what was cached and A doesn't.
         assert_eq!(f.hdu("A").unwrap().number, 1);
         assert_eq!(shape(&f, 1), [7, 5]);
@@ -2116,10 +2328,8 @@ mod tests {
         let (_, b) = two_image_file(&path);
         let f = FitsFile::open(&path).unwrap();
         assert_eq!(f.hdu(2).unwrap().read_image::<Vec<u16>>(&f).unwrap(), b);
-        let Storage::Disk { headers, .. } = &f.storage else {
-            panic!("on disk")
-        };
-        let parsed: Vec<bool> = headers
+        let parsed: Vec<bool> = index_of(&f)
+            .headers
             .get()
             .unwrap()
             .hdus

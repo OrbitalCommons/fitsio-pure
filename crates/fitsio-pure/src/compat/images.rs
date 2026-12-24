@@ -1,6 +1,7 @@
 use super::errors::{Error, Result};
 use super::fitsfile::FitsFile;
 use super::hdu::FitsHdu;
+use super::storage::{Old, CHUNK};
 use super::sys;
 
 /// Describes the shape and type of an image HDU.
@@ -969,7 +970,7 @@ fn image_storage(file: &FitsFile, hdu: &FitsHdu) -> Result<ImageStorage> {
         }
     };
     let bytes_per_pixel = crate::image::bytes_per_pixel(bitpix)?;
-    if core.data_start + core.data_len > file.data()?.len() {
+    if core.data_start + core.data_len > file.byte_len() {
         return Err(Error::Message(format!(
             "HDU {idx} data unit runs past the end of the file"
         )));
@@ -1059,13 +1060,18 @@ fn write_pixels<T: ToPhysical>(
             )));
         }
     }
-    let bytes = file.data_mut()?;
     let mut source = data;
     for &(first, count) in runs {
-        let start = storage.data_start + first * bytes_per_pixel;
-        let out = &mut bytes[start..start + count * bytes_per_pixel];
-        encode_into(&source[..count], storage, out)?;
-        source = &source[count..];
+        let (run, rest) = source.split_at(count);
+        let mut start = storage.data_start + first * bytes_per_pixel;
+        for values in run.chunks(CHUNK / bytes_per_pixel) {
+            let end = start + values.len() * bytes_per_pixel;
+            file.edit_bytes(start..end, Old::Replaced, |out| {
+                encode_into(values, storage, out)
+            })?;
+            start = end;
+        }
+        source = rest;
     }
     Ok(())
 }

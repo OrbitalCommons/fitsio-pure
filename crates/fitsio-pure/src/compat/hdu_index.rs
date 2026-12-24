@@ -13,8 +13,8 @@
 //! shows in its modification time. A reused walk is still checked against
 //! the file as it is used: each HDU's header must hash as it did when the
 //! file was walked, and the file is walked again if one doesn't, or if
-//! something needs all its HDUs. Files fitsio-pure writes are dropped from
-//! the cache.
+//! something needs all its HDUs. Files fitsio-pure writes, by saving them or
+//! in place, are dropped from the cache.
 //!
 //! The cache holds the most recently opened 256 files. The
 //! `FITSIO_PURE_HDU_INDEX_CACHE` environment variable, read once, sets
@@ -29,11 +29,17 @@ use crate::hdu::HduSpan;
 /// A file's HDUs, in order.
 pub(crate) type Index = Arc<[HduSpan]>;
 
+/// What identifies a file, whatever it holds, by any of its paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FileId {
+    dev: u64,
+    ino: u64,
+}
+
 /// What identifies a file's contents without reading them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileKey {
-    dev: u64,
-    ino: u64,
+    pub(crate) id: FileId,
     len: u64,
     mtime: i64,
     mtime_nsec: i64,
@@ -47,8 +53,10 @@ impl FileKey {
         {
             use std::os::unix::fs::MetadataExt;
             Some(FileKey {
-                dev: meta.dev(),
-                ino: meta.ino(),
+                id: FileId {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                },
                 len: meta.len(),
                 mtime: meta.mtime(),
                 mtime_nsec: meta.mtime_nsec(),
@@ -134,4 +142,10 @@ pub(crate) fn forget(path: &Path) {
     if let Some(key) = std::fs::metadata(path).ok().as_ref().and_then(FileKey::of) {
         entries().retain(|(k, _)| *k != key);
     }
+}
+
+/// Drops the file `id` identifies from the cache, whatever its length and
+/// modification time were when it was cached.
+pub(crate) fn forget_file(id: FileId) {
+    entries().retain(|(k, _)| k.id != id);
 }

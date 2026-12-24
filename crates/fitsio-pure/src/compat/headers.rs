@@ -279,12 +279,7 @@ fn write_key_to_file(
     // cfitsio refuses a NaN or infinite value with BAD_F2C.
     crate::header::check_finite(&value).map_err(|_| Error::status(sys::BAD_F2C))?;
 
-    let core_hdu = file
-        .parsed()?
-        .get(hdu.number)
-        .ok_or(Error::status(sys::END_OF_FILE))?;
-    let (header_start, data_start) = (core_hdu.header_start, core_hdu.data_start);
-    let mut cards = core_hdu.cards.clone();
+    let mut cards = file.hdu_at(hdu.number)?.cards.clone();
 
     if crate::header::needs_hierarch(name) {
         // A name a standard 8-byte keyword can't hold becomes a HIERARCH
@@ -343,7 +338,7 @@ fn write_key_to_file(
     // after it moves unless the header needs another block.
     cards.retain(|c| !c.is_end());
     let header = crate::header::serialize_file_header(&cards)?;
-    file.replace_bytes(header_start..data_start, &header)
+    file.replace_header(hdu.number, &header)
 }
 
 /// Whether cfitsio accepts `name`, upper-cased, as a keyword: digits, upper
@@ -372,12 +367,7 @@ pub(crate) fn write_commentary(
     text: &str,
 ) -> Result<()> {
     file.check_writable()?;
-    let core_hdu = file
-        .parsed()?
-        .get(hdu.number)
-        .ok_or(Error::status(sys::END_OF_FILE))?;
-    let (header_start, data_start) = (core_hdu.header_start, core_hdu.data_start);
-    let mut cards = core_hdu.cards.clone();
+    let mut cards = file.hdu_at(hdu.number)?.cards.clone();
     let text = text.as_bytes();
     let text = &text[..text.iter().position(|&b| b == 0).unwrap_or(text.len())];
     for piece in text.chunks(72) {
@@ -400,7 +390,7 @@ pub(crate) fn write_commentary(
     }
     cards.retain(|c| !c.is_end());
     let header = crate::header::serialize_file_header(&cards)?;
-    file.replace_bytes(header_start..data_start, &header)
+    file.replace_header(hdu.number, &header)
 }
 
 /// Write `LONGSTRN = 'OGIP 1.0'` and the `COMMENT` cards that explain the

@@ -13,6 +13,9 @@ mod atomic;
 #[cfg(feature = "std")]
 pub use atomic::{write_atomic, write_atomic_with, AtomicFile, Durability};
 
+#[cfg(feature = "compat")]
+pub(crate) use atomic::sync_dir_of;
+
 // ── no_std: provide our own implementations ──
 
 #[cfg(not(feature = "std"))]

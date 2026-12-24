@@ -11,6 +11,21 @@
 //! opt in with [`NewFitsFile::durable`](crate::compat::fitsfile::NewFitsFile::durable) or
 //! [`FitsFile::set_durable`](crate::compat::FitsFile::set_durable), at the cost of two
 //! fsyncs per save.
+//!
+//! # Editing in memory or in place
+//!
+//! [`FitsFile::edit`](crate::compat::FitsFile::edit) and
+//! [`FitsFile::create`](crate::compat::FitsFile::create) hold the file in
+//! memory whole, and save it as above, so changing one key of a file reads
+//! and rewrites all of it.
+//! [`FitsFile::edit_in_place`](crate::compat::FitsFile::edit_in_place) and
+//! [`NewFitsFile::in_place`](crate::compat::fitsfile::NewFitsFile::in_place)
+//! write each change to the file where it is, as cfitsio does, which takes
+//! little memory and only as much time as the change needs. That is not
+//! atomic: a crash or a failed write partway through a change can corrupt the
+//! file, and other readers can see it half changed. Use them for files too
+//! large for the first two, or that can be made again. The finished file has
+//! the same bytes either way.
 #![allow(missing_docs)]
 
 mod compression;
@@ -28,6 +43,7 @@ pub mod images;
 /// ndarray integration (requires the `array` feature).
 #[cfg(feature = "array")]
 pub mod ndarray_compat;
+mod storage;
 pub mod sys;
 /// Table column read/write traits and types.
 pub mod tables;

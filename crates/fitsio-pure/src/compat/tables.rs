@@ -1,8 +1,10 @@
 use super::errors::{Error, Result};
 use super::fitsfile::FitsFile;
 use super::hdu::FitsHdu;
+use super::storage::{Old, CHUNK};
 use super::sys;
 use crate::bintable::{BinaryColumnData, BinaryColumnType};
+use crate::block::padded_byte_len;
 
 /// A column to create, built as in `fitsio`:
 ///
@@ -1104,9 +1106,34 @@ fn write_col_inner(
     if first_row + rows > naxis2 {
         grow_table(file, idx, first_row + rows)?;
     }
-    let data = file.data_mut()?;
-    crate::bintable::write_column_cells(data, column_start, naxis1, column, first_row, col_data)?;
+    let width = column.byte_width;
+    for start in (0..rows).step_by(rows_per_write(naxis1, width)) {
+        let written = start..rows.min(start + rows_per_write(naxis1, width));
+        let first_cell = column_start + (first_row + start) * naxis1;
+        let end = first_cell + (written.len() - 1) * naxis1 + width;
+        let old = match written.len() == 1 || width == naxis1 {
+            true => Old::Replaced,
+            false => Old::Kept,
+        };
+        file.edit_bytes(first_cell..end, old, |bytes| {
+            let rows = written.clone();
+            crate::bintable::write_column_cells(bytes, 0, naxis1, column, col_data, rows)?;
+            Ok(())
+        })?;
+    }
     Ok(())
+}
+
+/// How many rows of a column whose cells are `width` bytes to write in one
+/// go, with the bytes between them. That is as many as fit in a [`CHUNK`],
+/// unless the rest of each row is so long that writing each cell by itself
+/// costs less than reading it and writing it back. Cells that overlap, as a
+/// wrong `NAXIS1` makes them, are written one by one too.
+fn rows_per_write(naxis1: usize, width: usize) -> usize {
+    match naxis1.checked_sub(width) {
+        Some(0..4096) => (CHUNK / naxis1.max(1)).max(1),
+        _ => 1,
+    }
 }
 
 /// Extend binary table HDU `idx` to `rows` rows in place, as cfitsio does:
@@ -1119,68 +1146,112 @@ fn write_col_inner(
 /// The file's parse is updated to match rather than redone, so appending a
 /// row at a time costs the row, not a parse of the file.
 fn grow_table(file: &mut FitsFile, idx: usize, rows: usize) -> Result<()> {
-    let (data, parsed) = file.bytes_and_parse_mut()?;
-    let (hdus, later) = parsed.hdus.split_at_mut(idx + 1);
-    let hdu = &mut hdus[idx];
-    let crate::hdu::HduInfo::BinaryTable { naxis1, naxis2, .. } = &mut hdu.info else {
-        return Err(Error::Message("HDU is not a binary table".to_string()));
-    };
-    let (naxis1, old_rows) = (*naxis1, std::mem::replace(naxis2, rows));
-    let added = (rows - old_rows) * naxis1;
-    let table_end = hdu.data_start + naxis1 * old_rows;
-    let heap_len = hdu.data_len - naxis1 * old_rows;
-    let old_end = hdu.data_start + crate::block::padded_byte_len(hdu.data_len);
-    let new_end = hdu.data_start + crate::block::padded_byte_len(hdu.data_len + added);
+    file.change_layout(|storage, parsed| {
+        let (hdus, later) = parsed.hdus.split_at_mut(idx + 1);
+        let hdu = &mut hdus[idx];
+        let crate::hdu::HduInfo::BinaryTable { naxis1, naxis2, .. } = hdu.info else {
+            return Err(Error::Message("HDU is not a binary table".to_string()));
+        };
+        let added = (rows - naxis2) * naxis1;
+        let table_end = hdu.data_start + naxis1 * naxis2;
+        let old_end = hdu.data_start + padded_byte_len(hdu.data_len);
+        let new_end = hdu.data_start + padded_byte_len(hdu.data_len + added);
+        let new_data_end = hdu.data_start + hdu.data_len + added;
 
-    set_card_value(data, hdu, "NAXIS2", |_| rows as i64)?;
-    let theap = hdu.cards.iter().find(|c| c.keyword_str() == "THEAP");
-    if matches!(
-        theap.and_then(|c| c.value.as_ref()),
-        Some(crate::value::Value::Integer(_))
-    ) {
-        set_card_value(data, hdu, "THEAP", |theap| theap + added as i64)?;
-    }
-    if new_end > old_end {
-        data.splice(old_end..old_end, core::iter::repeat_n(0, new_end - old_end));
+        let header = storage.bytes(hdu.header_start..hdu.data_start)?;
+        let mut cards = vec![NewCard::with_value(hdu, &header, "NAXIS2", |_| {
+            rows as i64
+        })?];
+        let theap = hdu.cards.iter().find(|c| c.keyword_str() == "THEAP");
+        if matches!(
+            theap.and_then(|c| c.value.as_ref()),
+            Some(crate::value::Value::Integer(_))
+        ) {
+            cards.push(NewCard::with_value(hdu, &header, "THEAP", |theap| {
+                theap + added as i64
+            })?);
+        }
+        drop(header);
+
+        // What the file is extended by is zeros already.
+        let zeroed_from = match storage.len() {
+            // The last HDU, perhaps without all of its padding.
+            len if len <= old_end => {
+                storage.set_len(new_end)?;
+                len
+            }
+            _ if new_end > old_end => {
+                storage.shift_tail(old_end, new_end)?;
+                storage.zero(new_data_end..new_end)?;
+                new_end
+            }
+            _ => new_end,
+        };
+        storage.copy_within(table_end..hdu.data_start + hdu.data_len, table_end + added)?;
+        let new_rows = table_end..table_end + added;
+        storage.zero(new_rows.start..new_rows.end.min(zeroed_from.max(new_rows.start)))?;
+
+        // The header last, as it describes the rest.
+        for card in cards {
+            storage.write_at(card.at, &card.bytes)?;
+            hdu.cards[card.index] = card.parsed;
+        }
+        if let crate::hdu::HduInfo::BinaryTable { naxis2, .. } = &mut hdu.info {
+            *naxis2 = rows;
+        }
+        hdu.data_len += added;
         for later in later {
             later.header_start += new_end - old_end;
             later.data_start += new_end - old_end;
         }
-    }
-    data.copy_within(table_end..table_end + heap_len, table_end + added);
-    data[table_end..table_end + added].fill(0);
-    hdu.data_len += added;
-    Ok(())
+        Ok(())
+    })
 }
 
-/// Rewrite the value of integer card `keyword` in `hdu`'s header in place,
-/// as `value` of its old value, keeping its comment and leaving every other
-/// card's bytes as they are. `hdu`'s parsed card is updated to match.
-fn set_card_value(
-    data: &mut [u8],
-    hdu: &mut crate::hdu::Hdu,
-    keyword: &str,
-    value: impl FnOnce(i64) -> i64,
-) -> Result<()> {
-    let header = &mut data[hdu.header_start..hdu.data_start];
-    let at = header
-        .chunks_exact(crate::CARD_SIZE)
-        .position(|card| card[..8].trim_ascii_end() == keyword.as_bytes())
-        .ok_or_else(|| Error::Message(format!("no {keyword} card to update")))?;
-    let parsed = hdu
-        .cards
-        .iter_mut()
-        .find(|c| c.keyword_str() == keyword)
-        .ok_or_else(|| Error::Message(format!("no {keyword} card to update")))?;
-    let Some(crate::value::Value::Integer(old)) = parsed.value else {
-        return Err(Error::Message(format!("{keyword} is not an integer")));
-    };
-    let mut card = crate::header::Card::new(keyword, crate::value::Value::Integer(value(old)))?;
-    card.comment = parsed.comment.clone();
-    let bytes = crate::header::format_card(&card);
-    *parsed = crate::header::parse_card(&bytes)?;
-    header[at * crate::CARD_SIZE..][..crate::CARD_SIZE].copy_from_slice(&bytes);
-    Ok(())
+/// A header card to be rewritten with a new value.
+struct NewCard {
+    /// Where it is in the file.
+    at: usize,
+    bytes: [u8; crate::CARD_SIZE],
+    /// Where it is among its HDU's parsed cards.
+    index: usize,
+    parsed: crate::header::Card,
+}
+
+impl NewCard {
+    /// Integer card `keyword` of `hdu`, whose header is `header`, with
+    /// `value` of its old value, and the comment it has.
+    fn with_value(
+        hdu: &crate::hdu::Hdu,
+        header: &[u8],
+        keyword: &str,
+        value: impl FnOnce(i64) -> i64,
+    ) -> Result<NewCard> {
+        let missing = || Error::Message(format!("no {keyword} card to update"));
+        let slot = header
+            .chunks_exact(crate::CARD_SIZE)
+            .position(|card| card[..8].trim_ascii_end() == keyword.as_bytes())
+            .ok_or_else(missing)?;
+        let index = hdu
+            .cards
+            .iter()
+            .position(|c| c.keyword_str() == keyword)
+            .ok_or_else(missing)?;
+        let old = &hdu.cards[index];
+        let Some(crate::value::Value::Integer(old_value)) = old.value else {
+            return Err(Error::Message(format!("{keyword} is not an integer")));
+        };
+        let new_value = crate::value::Value::Integer(value(old_value));
+        let mut card = crate::header::Card::new(keyword, new_value)?;
+        card.comment = old.comment.clone();
+        let bytes = crate::header::format_card(&card);
+        Ok(NewCard {
+            at: hdu.header_start + slot * crate::CARD_SIZE,
+            parsed: crate::header::parse_card(&bytes)?,
+            bytes,
+            index,
+        })
+    }
 }
 
 /// Where a bit (`X`) or byte (`B`) column's bytes are, for bit reads and
@@ -1299,22 +1370,36 @@ pub(crate) fn write_bits(
     if rows > column.naxis2 {
         grow_table(file, column.idx, rows)?;
     }
-    let data = file.data_mut()?;
-    // A byte at a time: the bits up to the first byte boundary, then 8 at a
-    // time.
-    let (head, tail) = bits.split_at((8 - start % 8).min(bits.len()));
-    let mut bit = start;
-    for byte_bits in std::iter::once(head).chain(tail.chunks(8)) {
-        let (byte, first_mask) = column.locate(bit);
-        let (mut mask, mut set) = (0, 0);
-        for (i, &on) in byte_bits.iter().enumerate() {
-            mask |= first_mask >> i;
-            if on {
-                set |= first_mask >> i;
+    let bits_per_row = column.bytes_per_row * 8;
+    let bits_per_write = rows_per_write(column.naxis1, column.bytes_per_row) * bits_per_row;
+    let mut first = start;
+    while first < end {
+        // Whole rows, after what the first bit leaves of its own.
+        let next = end.min(first - first % bits_per_row + bits_per_write);
+        let (first_byte, _) = column.locate(first);
+        let (last_byte, _) = column.locate(next - 1);
+        let bits = &bits[first - start..next - start];
+        file.edit_bytes(first_byte..last_byte + 1, Old::Kept, |bytes| {
+            // A byte at a time: the bits up to the first byte boundary, then
+            // 8 at a time.
+            let (head, tail) = bits.split_at((8 - first % 8).min(bits.len()));
+            let mut bit = first;
+            for byte_bits in std::iter::once(head).chain(tail.chunks(8)) {
+                let (byte, first_mask) = column.locate(bit);
+                let (mut mask, mut set) = (0, 0);
+                for (i, &on) in byte_bits.iter().enumerate() {
+                    mask |= first_mask >> i;
+                    if on {
+                        set |= first_mask >> i;
+                    }
+                }
+                let byte = &mut bytes[byte - first_byte];
+                *byte = *byte & !mask | set;
+                bit += byte_bits.len();
             }
-        }
-        data[byte] = data[byte] & !mask | set;
-        bit += byte_bits.len();
+            Ok(())
+        })?;
+        first = next;
     }
     Ok(())
 }
