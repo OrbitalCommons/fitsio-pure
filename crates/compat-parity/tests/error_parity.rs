@@ -277,3 +277,51 @@ fn check_status_matches() {
         }
     }
 }
+
+/// `write_key` of a NaN or infinite `f64` or `f32`, plain or with a comment,
+/// fails as `fitsio`'s does through cfitsio, and the header written before
+/// it is kept.
+#[test]
+fn nonfinite_keys_fail_as_in_fitsio() {
+    let dir = tempfile::tempdir().unwrap();
+    let c_path = dir.path().join("c.fits");
+    let p_path = dir.path().join("p.fits");
+    let mut c = CFits::create(&c_path).open().unwrap();
+    let mut p = PFits::create(&p_path).open().unwrap();
+    let c_hdu = c.primary_hdu().unwrap();
+    let p_hdu = p.primary_hdu().unwrap();
+    c_hdu.write_key(&mut c, "CCD-TEMP", -12.5f64).unwrap();
+    p_hdu.write_key(&mut p, "CCD-TEMP", -12.5f64).unwrap();
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for name in ["CCD-TEMP", "NEWKEY"] {
+            let what = format!("{name} = {value}");
+            assert_eq!(
+                p_err(p_hdu.write_key(&mut p, name, value)),
+                c_err(c_hdu.write_key(&mut c, name, value)),
+                "{what}"
+            );
+            assert_eq!(
+                p_err(p_hdu.write_key(&mut p, name, value as f32)),
+                c_err(c_hdu.write_key(&mut c, name, value as f32)),
+                "{what} as f32"
+            );
+            assert_eq!(
+                p_err(p_hdu.write_key(&mut p, name, (value, "degC"))),
+                c_err(c_hdu.write_key(&mut c, name, (value, "degC"))),
+                "{what} with a comment"
+            );
+        }
+    }
+    drop((c, p));
+    let cards = |path: &Path| {
+        let bytes = std::fs::read(path).unwrap();
+        let cards: Vec<String> = bytes[..2880]
+            .chunks(80)
+            .map(|card| String::from_utf8_lossy(card).into_owned())
+            .filter(|card| card.starts_with("CCD-TEMP") || card.starts_with("NEWKEY"))
+            .collect();
+        cards
+    };
+    assert_eq!(cards(&p_path), cards(&c_path));
+    assert_eq!(cards(&p_path).len(), 1);
+}

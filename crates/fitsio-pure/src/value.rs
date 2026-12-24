@@ -266,7 +266,8 @@ fn format_integer(n: i64) -> alloc::vec::Vec<u8> {
 /// neither a `.` nor an exponent (`1.`, `0.`), and an exponent form without a
 /// `.` rewritten as `%.1E` (`1.0E-20`). `digits` is 15 for `f64` cards, as
 /// cfitsio and `fitsio` write them, and 7 for `f32`. Infinities and NaN,
-/// which cfitsio refuses, are written as Rust formats them.
+/// which cfitsio refuses, are formatted as Rust formats them, but no header
+/// writer writes them: [`crate::header::serialize_header`] refuses them.
 fn format_g(f: f64, digits: usize) -> alloc::string::String {
     use alloc::format;
     use alloc::string::String;

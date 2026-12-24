@@ -38,7 +38,8 @@ impl Card {
     /// A card setting `keyword` to `value`, without a comment.
     ///
     /// The keyword must be 1 to 8 characters of upper-case letters, digits,
-    /// `-` and `_`.
+    /// `-` and `_`, and a number must not be NaN or infinite, which FITS
+    /// can't write ([`Error::InvalidValue`]).
     pub fn new(keyword: &str, value: Value) -> Result<Card> {
         let valid = (1..=8).contains(&keyword.len())
             && keyword
@@ -47,6 +48,7 @@ impl Card {
         if !valid {
             return Err(Error::InvalidKeyword);
         }
+        check_finite(&value)?;
         let mut name = [b' '; 8];
         name[..keyword.len()].copy_from_slice(keyword.as_bytes());
         Ok(Card {
@@ -505,6 +507,19 @@ pub fn header_byte_len(data: &[u8]) -> Result<usize> {
 
 // ── Writing ──
 
+/// Refuses a NaN or infinite number, which FITS has no way to write in a
+/// header: cfitsio refuses to write one, and astropy refuses a header that
+/// holds one.
+pub(crate) fn check_finite(value: &Value) -> Result<()> {
+    match value {
+        Value::Float(f) if !f.is_finite() => Err(Error::InvalidValue),
+        Value::ComplexFloat(re, im) if !(re.is_finite() && im.is_finite()) => {
+            Err(Error::InvalidValue)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Serialize a [`Card`] into an 80-byte FITS card image.
 pub fn format_card(card: &Card) -> [u8; CARD_SIZE] {
     let mut buf = [b' '; CARD_SIZE];
@@ -643,6 +658,7 @@ pub fn needs_longstrn(cards: &[Card]) -> bool {
 /// );
 /// ```
 pub fn hierarch_cards(name: &str, value: &Value, comment: Option<&str>) -> Result<Vec<Card>> {
+    check_finite(value)?;
     let name = strip_hierarch(name);
     let lead = Lead::Hierarch(name);
     let room = first_card_room(&lead).ok_or(Error::InvalidValue)?;
@@ -1030,13 +1046,17 @@ fn detect_hdu_type(cards: &[Card]) -> Option<HduType> {
 ///
 /// Validates that mandatory keywords are present and correctly ordered
 /// per the FITS standard before serializing. Returns an error if the
-/// header does not conform.
+/// header does not conform, or [`Error::InvalidValue`] if a value is a NaN
+/// or infinite number, which FITS can't write.
 ///
 /// Appends the END card and pads the final block with blank cards.
 /// The returned length is always a multiple of [`BLOCK_SIZE`].
 pub fn serialize_header(cards: &[Card]) -> Result<Vec<u8>> {
     if let Some(hdu_type) = detect_hdu_type(cards) {
         validate_required_keywords(hdu_type, cards)?;
+    }
+    for value in cards.iter().filter_map(|card| card.value.as_ref()) {
+        check_finite(value)?;
     }
 
     let formatted: Vec<[u8; CARD_SIZE]> = cards.iter().flat_map(format_cards).collect();
