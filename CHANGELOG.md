@@ -2,10 +2,16 @@
 
 ## Unreleased
 
+Welcome to new contributor Christoph Deil (@cdeil), who added the one-pass table column reads below (#240).
+
 ### Added
 
-- **`bintable::read_binary_columns_into`: several columns of a row range into caller-owned buffers, in one pass over the rows.** Each `read_binary_column_range` call parses the column cards again, allocates a `Vec` and makes its own pass over the rows, so reading several columns of a large table in chunks parses and allocates per chunk and column. The new function takes the columns from `parse_binary_table_columns` once, and a `BinaryColumnBuffer` per column (`Float(&mut [f32])`, `Double(&mut [f64])`, …). Values equal `read_binary_column_range`'s bit for bit; `TSCALn`, `TZEROn` and `TNULLn` are not applied, as there. Fixed-width columns only (logical, integer, float, complex); string, bit and variable-length columns, and buffers of the wrong type or length, are `Error::InvalidValue`.
+- **`bintable::read_binary_columns_into`: several columns of a row range into caller-owned buffers, in one pass over the rows.** Each `read_binary_column_range` call parses the column cards again, allocates a `Vec` and makes its own pass over the rows, so reading several columns of a large table in chunks parses and allocates per chunk and column. The new function takes the columns from `parse_binary_table_columns` once, and a `BinaryColumnBuffer` per column (`Float(&mut [f32])`, `Double(&mut [f64])`, …). Values equal `read_binary_column_range`'s bit for bit; `TSCALn`, `TZEROn` and `TNULLn` are not applied, as there. Fixed-width columns only (logical, integer, float, complex); string, bit and variable-length columns, and buffers of the wrong type or length, are `Error::InvalidValue`. (#240, thanks @cdeil)
 - `table-benchmark` in `fits-benchmark`: times reading three `E` columns of a synthetic table with `read_binary_column`, `read_binary_column_range` per chunk, and `read_binary_columns_into` whole and per chunk, and counts their allocations.
+
+### Fixed
+
+- **compat: `write_key` with `HISTORY` or `COMMENT` adds a card each time, as `fitsio` does through cfitsio, instead of overwriting the last one.** A second commentary write to an HDU, even on a newly created file, replaced the first card's value and kept the old text as a comment, so `HISTORY` records were lost. A `COMMENT` write also overwrote the standard "FITS (Flexible Image Transport System)" comment of a new file. Other keys are still updated in place. The cards written now match `fitsio` 0.21.9 with cfitsio byte for byte, on new files and on files opened for editing.
 
 ## 0.31.3
 

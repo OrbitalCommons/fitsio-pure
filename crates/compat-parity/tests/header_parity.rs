@@ -747,6 +747,50 @@ fn commentary_and_longstrn_cards_match_cfitsio() {
     assert_eq!(p_cards, c_cards);
 }
 
+macro_rules! write_commentary_keys {
+    ($hdu:expr, $f:expr) => {{
+        $hdu.write_key($f, "HISTORY", "first history").unwrap();
+        $hdu.write_key($f, "HISTORY", "second history".to_string())
+            .unwrap();
+        $hdu.write_key($f, "COMMENT", "first comment").unwrap();
+        $hdu.write_key($f, "HISTORY", "third history").unwrap();
+        $hdu.write_key($f, "COMMENT", "second comment").unwrap();
+    }};
+}
+
+/// `write_key` with `HISTORY` or `COMMENT` adds a card each time, as
+/// `fitsio`'s does through cfitsio's `ffpky`, to a new file and to one
+/// opened for editing: the headers match byte for byte.
+#[test]
+fn history_and_comment_keys_add_cards_as_fitsio_does() {
+    let dir = tempfile::tempdir().unwrap();
+    for edit in [false, true] {
+        let c_path = dir.path().join(format!("c-{edit}.fits"));
+        let p_path = dir.path().join(format!("p-{edit}.fits"));
+        {
+            let mut c = CFits::create(&c_path).open().unwrap();
+            if edit {
+                drop(c);
+                c = CFits::edit(&c_path).unwrap();
+            }
+            let hdu = c.primary_hdu().unwrap();
+            write_commentary_keys!(hdu, &mut c);
+        }
+        {
+            let mut p = PureFits::create(&p_path).open().unwrap();
+            if edit {
+                drop(p);
+                p = PureFits::edit(&p_path).unwrap();
+            }
+            let hdu = p.primary_hdu().unwrap();
+            write_commentary_keys!(hdu, &mut p);
+        }
+        let c_cards = written_cards(&c_path);
+        assert_eq!(c_cards.len(), 5, "{c_cards:#?}");
+        assert_eq!(written_cards(&p_path), c_cards, "edit {edit}");
+    }
+}
+
 /// The cards after `SIMPLE`/`BITPIX`/`NAXIS` of `path`'s primary header.
 fn written_cards(path: &std::path::Path) -> Vec<String> {
     primary_header_cards(path)
