@@ -177,6 +177,7 @@ fn check_card(card: &Card, commentary: bool) -> Result<()> {
         (Some(Value::String(s)), false) if s.len() + s.matches('\'').count() > MAX_CARD_STRING => {
             Err(Error::InvalidValue)
         }
+        (Some(value), false) => crate::header::check_finite(value),
         _ => Ok(()),
     }
 }

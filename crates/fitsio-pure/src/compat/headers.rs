@@ -276,6 +276,8 @@ fn write_key_to_file(
     if !valid_keyword(name) {
         return Err(Error::status(sys::BAD_KEYCHAR));
     }
+    // cfitsio refuses a NaN or infinite value with BAD_F2C.
+    crate::header::check_finite(&value).map_err(|_| Error::status(sys::BAD_F2C))?;
 
     let core_hdu = file
         .parsed()?
@@ -340,7 +342,7 @@ fn write_key_to_file(
     // Only this HDU's header changes. It is rewritten in place, so nothing
     // after it moves unless the header needs another block.
     cards.retain(|c| !c.is_end());
-    let header = crate::header::serialize_header(&cards)?;
+    let header = crate::header::serialize_file_header(&cards)?;
     file.replace_bytes(header_start..data_start, &header)
 }
 
@@ -397,7 +399,7 @@ pub(crate) fn write_commentary(
         insert_before_end(&mut cards, card);
     }
     cards.retain(|c| !c.is_end());
-    let header = crate::header::serialize_header(&cards)?;
+    let header = crate::header::serialize_file_header(&cards)?;
     file.replace_bytes(header_start..data_start, &header)
 }
 
@@ -587,6 +589,69 @@ mod tests {
             }
             assert!(written[3].1.contains("/ why"), "{written:#?}");
         }
+    }
+
+    /// `write_key` of a NaN or infinite `f64` or `f32` fails with cfitsio's
+    /// `BAD_F2C`, as `fitsio`'s does, and leaves the header as it was.
+    #[test]
+    fn nonfinite_keys_are_refused_with_bad_f2c() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nonfinite.fits");
+        let mut f = FitsFile::create(&path).open().unwrap();
+        let hdu = f.primary_hdu().unwrap();
+        hdu.write_key(&mut f, "CCD-TEMP", -12.5f64).unwrap();
+        let before = f.data().unwrap().to_vec();
+        let bad_f2c = |result: Result<()>| matches!(result, Err(Error::Fits(e)) if e.status == sys::BAD_F2C as i32);
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for name in ["CCD-TEMP", "NEWKEY", "HIERARCH ESO DET TEMP"] {
+                assert!(
+                    bad_f2c(hdu.write_key(&mut f, name, value)),
+                    "{name} {value}"
+                );
+                let commented = hdu.write_key(&mut f, name, (value, "degC"));
+                assert!(bad_f2c(commented), "{name} {value}");
+                assert!(
+                    bad_f2c(hdu.write_key(&mut f, name, value as f32)),
+                    "{name} {value}"
+                );
+            }
+        }
+        assert_eq!(f.data().unwrap(), before);
+        assert_eq!(hdu.read_key::<f64>(&f, "CCD-TEMP").unwrap(), -12.5);
+    }
+
+    /// A NaN the file already holds is kept when another key is updated, and
+    /// can be replaced by a finite value.
+    #[test]
+    fn a_nan_already_in_the_file_does_not_stop_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nan.fits");
+        {
+            let mut f = FitsFile::create(&path).open().unwrap();
+            let hdu = f.primary_hdu().unwrap();
+            hdu.write_key(&mut f, "CCD-TEMP", 1i64).unwrap();
+            hdu.write_key(&mut f, "OBJECT", "M31").unwrap();
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        let nan = format!("{:<80}", "CCD-TEMP=                  NaN");
+        let card = bytes
+            .chunks_mut(80)
+            .find(|card| card.starts_with(b"CCD-TEMP"))
+            .unwrap();
+        card.copy_from_slice(nan.as_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut f = FitsFile::edit(&path).unwrap();
+        let hdu = f.primary_hdu().unwrap();
+        hdu.write_key(&mut f, "OBJECT", "M33").unwrap();
+        assert_eq!(hdu.read_key::<String>(&f, "OBJECT").unwrap(), "M33");
+        assert!(f
+            .data()
+            .unwrap()
+            .chunks(80)
+            .any(|card| card == nan.as_bytes()));
+        hdu.write_key(&mut f, "CCD-TEMP", -12.5f64).unwrap();
+        assert_eq!(hdu.read_key::<f64>(&f, "CCD-TEMP").unwrap(), -12.5);
     }
 
     #[test]
