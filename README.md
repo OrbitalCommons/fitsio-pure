@@ -53,6 +53,10 @@ let hdu = fits.hdu(1)?;
 let prob: Vec<f64> = hdu.read_col(&fits, "PROB")?;
 ```
 
+### Editing large files in place
+
+`FitsFile::edit` and `create` hold the whole file in memory and save it atomically, so a crash can't corrupt it. For a file too large for that, `FitsFile::edit_in_place(path)` and `FitsFile::create(path).in_place()` write each change to the file on disk as cfitsio does: changing a key of a 1 GB file takes under a millisecond and 10 MB of memory. **This is not atomic: a crash or a failed write partway can corrupt the file.** See [the compat guide](docs/compat-guide.md#editing-in-memory-or-in-place) for which to use.
+
 ## Comparison with other Rust FITS libraries
 
 | | **fitsio-pure** | **fitsio** | **fitsrs** |
