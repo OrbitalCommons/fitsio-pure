@@ -400,11 +400,17 @@ impl FitsFile {
     /// Call [`flush`](FitsFile::flush) when done: dropping the file saves it
     /// too, but loses any error doing so.
     ///
-    /// A gzip-compressed file is refused, as cfitsio refuses it: saving would
-    /// replace it with uncompressed bytes. Decompress it first to edit it.
+    /// Fails with `FILE_NOT_OPENED`, as cfitsio does, if the file can't be
+    /// opened for writing: replacing a write-protected file needs only
+    /// permission to write to its directory. A gzip-compressed file is refused,
+    /// as cfitsio refuses it: saving would replace it with uncompressed bytes.
+    /// Decompress it first to edit it.
     pub fn edit<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        let data = std::fs::read(path).map_err(|_| Error::status(sys::FILE_NOT_OPENED))?;
+        let (mut file, meta) = open_for_writing(path)?;
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        file.read_to_end(&mut data)
+            .map_err(|_| Error::status(sys::FILE_NOT_OPENED))?;
         if crate::gzip::is_gzip(&data) {
             return Err(Error::Message(format!(
                 "{} is gzip-compressed and can only be opened read-only",
@@ -465,16 +471,7 @@ impl FitsFile {
     /// changed in place.
     pub fn edit_in_place<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        let not_opened = |_| Error::status(sys::FILE_NOT_OPENED);
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(not_opened)?;
-        let meta = file.metadata().map_err(not_opened)?;
-        if !meta.is_file() {
-            return Err(Error::status(sys::FILE_NOT_OPENED));
-        }
+        let (mut file, meta) = open_for_writing(path)?;
         let mut magic = [0u8; 2];
         if file.read_exact(&mut magic).is_ok() && crate::gzip::is_gzip(&magic) {
             return Err(Error::Message(format!(
@@ -1411,6 +1408,18 @@ fn image_hdu_header(
 /// `fitsio` checks the open mode itself.
 const READONLY_STATUS: u32 = 602;
 
+/// The file at `path`, opened to be read and written, or `FILE_NOT_OPENED`.
+fn open_for_writing(path: &Path) -> Result<(std::fs::File, std::fs::Metadata)> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .and_then(|file| file.metadata().map(|meta| (file, meta)))
+        .ok()
+        .filter(|(_, meta)| meta.is_file())
+        .ok_or_else(|| Error::status(sys::FILE_NOT_OPENED))
+}
+
 fn gunzip_if_compressed(data: Vec<u8>) -> Result<Vec<u8>> {
     if crate::gzip::is_gzip(&data) {
         Ok(crate::gzip::decompress(&data)?)
@@ -1591,6 +1600,26 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, [std::ffi::OsString::from("test.fits")]);
+    }
+
+    /// Saving would replace the file, which takes no permission to write to it.
+    #[test]
+    fn a_write_protected_file_is_refused_when_opened_for_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.fits");
+        drop(FitsFile::create(&path).open().unwrap());
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        // Root can write to it all the same.
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return;
+        }
+        for edit in [FitsFile::edit, FitsFile::edit_in_place] {
+            let refused = edit(&path).err();
+            assert!(matches!(refused, Some(Error::Fits(e)) if e.status == 104));
+        }
+        FitsFile::open(&path).unwrap();
     }
 
     #[cfg(unix)]

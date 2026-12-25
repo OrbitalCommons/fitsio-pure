@@ -218,10 +218,26 @@ fn an_hdu_is_added_where_cfitsio_adds_it_to_a_file_with_just_its_padding() {
 }
 
 #[test]
-fn a_write_protected_file_is_refused_with_cfitsios_status() {
+fn a_file_that_cannot_be_written_is_refused_with_cfitsios_status() {
+    let refused_alike = |path: &Path| {
+        let cfitsio = match fitsio::FitsFile::edit(path) {
+            Err(fitsio::errors::Error::Fits(e)) => e.status,
+            other => panic!("{path:?}: {:?}", other.err()),
+        };
+        for edit in [compat::FitsFile::edit, compat::FitsFile::edit_in_place] {
+            match edit(path) {
+                Err(compat::errors::Error::Fits(e)) => assert_eq!(e.status, cfitsio, "{path:?}"),
+                other => panic!("{path:?}: {:?}", other.err()),
+            }
+        }
+    };
     let dir = tempfile::tempdir().unwrap();
+    refused_alike(dir.path());
+    refused_alike(&dir.path().join("missing.fits"));
+
     let path = dir.path().join("protected.fits");
     drop(fitsio::FitsFile::create(&path).open().unwrap());
+    let bytes = std::fs::read(&path).unwrap();
     let mut permissions = std::fs::metadata(&path).unwrap().permissions();
     permissions.set_readonly(true);
     std::fs::set_permissions(&path, permissions).unwrap();
@@ -229,13 +245,11 @@ fn a_write_protected_file_is_refused_with_cfitsios_status() {
     if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
         return;
     }
-    let cfitsio = match fitsio::FitsFile::edit(&path) {
-        Err(fitsio::errors::Error::Fits(e)) => e.status,
-        other => panic!("{:?}", other.err()),
-    };
-    let pure = match compat::FitsFile::edit_in_place(&path) {
-        Err(compat::errors::Error::Fits(e)) => e.status,
-        other => panic!("{:?}", other.err()),
-    };
-    assert_eq!(pure, cfitsio);
+    refused_alike(&path);
+    // It still opens to be read.
+    assert_eq!(
+        compat::FitsFile::open(&path).unwrap().data().unwrap(),
+        bytes
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
