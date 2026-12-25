@@ -1869,6 +1869,26 @@ mod tests {
     }
 
     #[test]
+    fn groups_of_a_file_cut_short_read_as_far_as_they_go() {
+        // Two groups of 8 floats, and the third's parameters.
+        let bytes = groups_file().0.into_bytes().unwrap();
+        let f = FitsFile::from_bytes(&bytes[..2880 + 2 * 32 + 8]).unwrap();
+        let hdu = f.primary_hdu().unwrap();
+        let mut params = [0f32; 6];
+        hdu.read_group_params(&f, 0, 0, &mut params).unwrap();
+        assert_eq!(params, [0.0, 1.0, 8.0, 9.0, 16.0, 17.0]);
+        hdu.read_group_data(&f, 1, 0, &mut params).unwrap();
+        let missing = [
+            hdu.read_group_params(&f, 1, 0, &mut params),
+            hdu.read_group_data(&f, 2, 0, &mut params),
+        ];
+        assert_eq!(
+            missing.map(|read| status(read.unwrap_err())),
+            [sys::READ_ERROR; 2]
+        );
+    }
+
+    #[test]
     fn group_data_reads_scaled_and_across_groups_as_ffgpve_does() {
         let (f, hdu) = groups_file();
         let read = |group, first, n| {
