@@ -478,6 +478,22 @@ pub fn parse_fits_headers<R>(len: usize, read_at: R) -> Result<FitsData>
 where
     R: FnMut(usize, &mut [u8]) -> Result<()>,
 {
+    let parsed = parse_cut_fits_headers(len, read_at)?;
+    match parsed.hdus.last() {
+        Some(last) if last.data_len > 0 && last.data_start + last.data_len > len => {
+            Err(Error::UnexpectedEof)
+        }
+        _ => Ok(parsed),
+    }
+}
+
+/// [`parse_fits_headers`] of a file that may end before its last HDU's data
+/// unit does. That HDU is found like any other, so its `data_len` can run
+/// past the end of the file.
+pub(crate) fn parse_cut_fits_headers<R>(len: usize, read_at: R) -> Result<FitsData>
+where
+    R: FnMut(usize, &mut [u8]) -> Result<()>,
+{
     let hdus = walk_headers(len, read_at, |header| {
         Ok((parse_header_blocks(header)?, ()))
     })?;
@@ -498,7 +514,7 @@ pub(crate) struct HduSpan {
     pub(crate) header_hash: u64,
 }
 
-/// [`parse_fits_headers`], decoding only the cards that say where each HDU
+/// [`parse_cut_fits_headers`], decoding only the cards that say where each HDU
 /// lies and what it holds: the same HDUs, offsets and [`HduInfo`]s, and the
 /// same errors, without each header's other cards.
 #[cfg(feature = "compat")]
@@ -542,7 +558,8 @@ pub(crate) fn header_hash(header: &[u8]) -> u64 {
 /// Walks the HDUs of a FITS file `len` bytes long, header by header, with
 /// `decode` reading each header's cards (and anything else wanted from its
 /// bytes). Which HDUs a file has, and which headers are errors, are decided
-/// here, from what `decode` gives.
+/// here, from what `decode` gives. Only the last HDU's data unit can run past
+/// the end of the file.
 fn walk_headers<R, D, T>(len: usize, mut read_at: R, mut decode: D) -> Result<Vec<(Hdu, T)>>
 where
     R: FnMut(usize, &mut [u8]) -> Result<()>,
@@ -578,13 +595,8 @@ where
             Err(e) => return Err(e),
         };
 
-        // Require that all actual data bytes are present, but allow
-        // the trailing block padding to be missing.  Many real-world
-        // files (HiPS tiles from Aladin/Hipsgen) omit trailing padding.
-        if hdu.data_len > 0 && hdu.data_start + hdu.data_len > len {
-            return Err(Error::UnexpectedEof);
-        }
-
+        // The last block's padding may be missing: many real-world files
+        // (HiPS tiles from Aladin/Hipsgen) omit it.
         offset = hdu.data_start + padded_byte_len(hdu.data_len);
         hdus.push((hdu, extra));
         if offset >= len {
@@ -610,11 +622,19 @@ where
     if first && !is_primary {
         return Err(Error::InvalidHeader("first HDU must be primary"));
     }
+    let info = parse_hdu_info(&cards, is_primary)?;
+    let data_start = offset + header.len();
+    let data_len = compute_data_byte_len(&cards, is_primary)?;
+    // So that offsets into the data unit and its padding can't overflow.
+    data_len
+        .checked_next_multiple_of(BLOCK_SIZE)
+        .and_then(|padded| padded.checked_add(data_start))
+        .ok_or(Error::InvalidHeader("data size overflow"))?;
     let hdu = Hdu {
-        info: parse_hdu_info(&cards, is_primary)?,
+        info,
         header_start: offset,
-        data_start: offset + header.len(),
-        data_len: compute_data_byte_len(&cards, is_primary)?,
+        data_start,
+        data_len,
         cards,
     };
     Ok((hdu, extra))
@@ -1237,7 +1257,7 @@ mod skim_tests {
 
     /// Asserts the skim of `data` agrees with its full parse.
     fn agree(data: &[u8], what: &str) {
-        let full = parse_fits_headers(data.len(), read(data));
+        let full = parse_cut_fits_headers(data.len(), read(data));
         let skim = scan_fits_headers(data.len(), read(data));
         match (full, skim) {
             (Ok(full), Ok(skim)) => {

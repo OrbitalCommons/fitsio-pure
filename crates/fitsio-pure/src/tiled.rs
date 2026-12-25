@@ -662,6 +662,32 @@ impl TileGrid {
             .collect()
     }
 
+    /// Whether each tile holds any pixel of `runs`, each `(first pixel,
+    /// count)` in the flat image and inside it.
+    #[cfg(feature = "compat")]
+    fn holding(&self, runs: &[(usize, usize)]) -> Vec<bool> {
+        let mut holds = alloc::vec![false; self.len()];
+        let (width, tile_width) = (self.dims[0], self.tile[0]);
+        for &(first, count) in runs {
+            let (mut at, end) = (first, first + count);
+            // One row of the image at a time.
+            while at < end {
+                let x = at % width;
+                let len = (width - x).min(end - at);
+                let (mut higher, mut stride, mut index) = (at / width, self.counts[0], 0);
+                for ax in 1..self.dims.len() {
+                    index += higher % self.dims[ax] / self.tile[ax] * stride;
+                    higher /= self.dims[ax];
+                    stride *= self.counts[ax];
+                }
+                let tiles = index + x / tile_width..index + (x + len - 1) / tile_width + 1;
+                holds[tiles].fill(true);
+                at += len;
+            }
+        }
+        holds
+    }
+
     /// The tiles overlapping the box `bounds`, in table order.
     fn overlapping(&self, bounds: &[Range<usize>]) -> Vec<usize> {
         if bounds.iter().any(|r| r.is_empty()) {
@@ -809,23 +835,37 @@ pub fn read_tiled_image(fits_data: &[u8], hdu: &Hdu) -> Result<ImageData> {
         return Err(Error::InvalidHeader("not a compressed image HDU"));
     };
     let kind = Kind::from_zbitpix(*zbitpix)?;
-    let total_pixels = checked_pixels(hdu)?;
-    if total_pixels == 0 {
+    if checked_pixels(hdu)? == 0 {
         return Ok(kind.decode_be(&[]));
     }
 
     let rows = in_data(fits_data, hdu.data_start, 0, Tiles::rows_len(hdu)?)?;
     let tiles = Tiles::new(hdu, rows)?;
-    let bytes =
-        |_row: usize, offset: usize, len: usize| in_data(fits_data, hdu.data_start, offset, len);
-    Ok(match kind {
-        Kind::U8 => ImageData::U8(tiles.scatter(total_pixels, &bytes)?),
-        Kind::I16 => ImageData::I16(tiles.scatter(total_pixels, &bytes)?),
-        Kind::I32 => ImageData::I32(tiles.scatter(total_pixels, &bytes)?),
-        Kind::I64 => ImageData::I64(tiles.scatter(total_pixels, &bytes)?),
-        Kind::F32 => ImageData::F32(tiles.scatter(total_pixels, &bytes)?),
-        Kind::F64 => ImageData::F64(tiles.scatter(total_pixels, &bytes)?),
-    })
+    tiles.image(fits_data, &|_| true)
+}
+
+/// [`read_tiled_image`] of the pixels `runs`, each `(first pixel, count)` in
+/// the flat image, decoding only the tiles that hold them: the other tiles'
+/// pixels are zeros, for the caller not to use. `present(offset, len)` fails
+/// if any of those bytes of the data unit, which hold a tile, aren't there.
+#[cfg(feature = "compat")]
+pub(crate) fn read_tiled_runs<E: From<Error>>(
+    fits_data: &[u8],
+    hdu: &Hdu,
+    runs: &[(usize, usize)],
+    present: impl Fn(usize, usize) -> core::result::Result<(), E>,
+) -> core::result::Result<ImageData, E> {
+    if checked_pixels(hdu)? == 0 {
+        return Ok(read_tiled_image(fits_data, hdu)?);
+    }
+    let rows = in_data(fits_data, hdu.data_start, 0, Tiles::rows_len(hdu)?)?;
+    let tiles = Tiles::new(hdu, rows)?;
+    let wanted = tiles.grid.holding(runs);
+    for row in (0..wanted.len()).filter(|&row| wanted[row]) {
+        let span = tiles.span(row)?;
+        present(span.offset, span.len)?;
+    }
+    Ok(tiles.image(fits_data, &|row| wanted[row])?)
 }
 
 /// `len` bytes at `offset` into the data unit that starts at `start`.
@@ -1131,21 +1171,45 @@ impl<'a> Tiles<'a> {
         }
     }
 
-    /// Decodes every tile and scatters it into a flat image of
-    /// `total_pixels`.
+    /// The whole image, from the file's bytes, with the tiles at the table
+    /// rows that aren't `wanted` left as zeros.
+    fn image(
+        &self,
+        fits_data: &[u8],
+        wanted: &(dyn Fn(usize) -> bool + Sync),
+    ) -> Result<ImageData> {
+        let start = self.hdu.data_start;
+        let bytes = |_row: usize, offset: usize, len: usize| in_data(fits_data, start, offset, len);
+        Ok(match self.kind {
+            Kind::U8 => ImageData::U8(self.scatter(&bytes, wanted)?),
+            Kind::I16 => ImageData::I16(self.scatter(&bytes, wanted)?),
+            Kind::I32 => ImageData::I32(self.scatter(&bytes, wanted)?),
+            Kind::I64 => ImageData::I64(self.scatter(&bytes, wanted)?),
+            Kind::F32 => ImageData::F32(self.scatter(&bytes, wanted)?),
+            Kind::F64 => ImageData::F64(self.scatter(&bytes, wanted)?),
+        })
+    }
+
+    /// Decodes the tiles at the table rows `wanted` and scatters them into a
+    /// flat image, zeros elsewhere.
     ///
     /// Reassembly is a scatter rather than an append because a tile is a
     /// rectangle: appending is only correct in the special case
     /// `ZTILE1 == ZNAXIS1`, where a tile happens to span whole image rows.
-    fn scatter<T: TileValue>(&self, total_pixels: usize, bytes: &TileBytes<'_>) -> Result<Vec<T>> {
+    fn scatter<T: TileValue>(
+        &self,
+        bytes: &TileBytes<'_>,
+        wanted: &(dyn Fn(usize) -> bool + Sync),
+    ) -> Result<Vec<T>> {
         let rows = self.grid.len();
-        let mut output = try_zeroed(total_pixels)?;
+        let mut output = try_zeroed(checked_pixels(self.hdu)?)?;
         // Each band of the output is filled by its own run of tiles, so bands
         // decode independently (in parallel with the `parallel` feature).
         let (band_len, tiles_per_band) = self.grid.bands();
         crate::par::try_chunks_mut(&mut output, band_len, |start, band| {
             let first = start / band_len * tiles_per_band;
-            for row in first..(first + tiles_per_band).min(rows) {
+            let band_rows = first..(first + tiles_per_band).min(rows);
+            for row in band_rows.filter(|&row| wanted(row)) {
                 let values = T::take(self.decode(row, bytes)?)
                     .ok_or(Error::DecompressionError("tile decoded to the wrong type"))?;
                 self.grid.blit(row, &values, band, start);

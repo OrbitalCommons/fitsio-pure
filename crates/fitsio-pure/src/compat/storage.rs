@@ -11,8 +11,10 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use super::disk::DiskFile;
-use super::errors::Result;
+use super::errors::{Error, Result};
 use super::hdu_index::{FileKey, Index};
+use super::sys;
+use crate::BLOCK_SIZE;
 
 /// The most bytes of a file held at once to change or move them, and so the
 /// most a write function should pass to [`Storage::edit_bytes`] in one call.
@@ -129,9 +131,43 @@ impl Storage {
         }
     }
 
-    /// Fill `buf` with the bytes from `offset`. From disk, a `sparse` read
-    /// reads only those bytes (see [`DiskFile::read_sparse_at`]).
+    /// Fail unless the file has the `len` bytes from `offset`, with the
+    /// status of cfitsio's read of them: `END_OF_FILE` or `READ_ERROR`.
+    ///
+    /// It reads fewer than 8640 bytes a 2880-byte record at a time. If the
+    /// first record isn't there at all that is `END_OF_FILE`, and if it is
+    /// there in part `READ_ERROR`; if it is whole, the same goes for the last
+    /// record. It reads more bytes at once, and any missing is `READ_ERROR`.
+    /// `scattered` bytes, such as a column's, are always read by the record.
+    pub(crate) fn check_has(&self, offset: usize, len: usize, scattered: bool) -> Result<()> {
+        const MIN_DIRECT: usize = 3 * BLOCK_SIZE;
+        let end = offset.checked_add(len);
+        if len == 0 || end.is_some_and(|end| end <= self.len()) {
+            return Ok(());
+        }
+        let record = |at: usize| at / BLOCK_SIZE;
+        let first_whole = record(offset) < record(self.len());
+        let deciding = match first_whole {
+            true => record(end.unwrap_or(usize::MAX) - 1),
+            false => record(offset),
+        };
+        let by_record = scattered || len < MIN_DIRECT;
+        Err(Error::status(
+            match by_record && deciding * BLOCK_SIZE >= self.len() {
+                true => sys::END_OF_FILE,
+                false => sys::READ_ERROR,
+            },
+        ))
+    }
+
+    /// Fill `buf` with the bytes from `offset`, or fail as
+    /// [`Storage::check_has`] does. From disk, a `sparse` read reads only
+    /// those bytes (see [`DiskFile::read_sparse_at`]).
     pub(crate) fn read_at(&self, offset: usize, buf: &mut [u8], sparse: bool) -> Result<()> {
+        self.check_has(offset, buf.len(), false)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
         let data = match self {
             Storage::Memory(data) => data,
             Storage::Disk { file, loaded, .. } => {
@@ -142,11 +178,7 @@ impl Storage {
                 }
             }
         };
-        let bytes = offset
-            .checked_add(buf.len())
-            .and_then(|end| data.get(offset..end))
-            .ok_or(crate::Error::UnexpectedEof)?;
-        buf.copy_from_slice(bytes);
+        buf.copy_from_slice(&data[offset..offset + buf.len()]);
         Ok(())
     }
 
