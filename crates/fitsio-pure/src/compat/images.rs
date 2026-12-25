@@ -286,11 +286,29 @@ fn read_into<T: FromPhysical>(
             read_run(file, core.data_start, *bitpix, first, scale, buf, false)
         }
         _ => {
-            let (bytes, local) = file.hdu_data(core)?;
-            let data = crate::image::read_image_data(&bytes, &local)?;
+            let data = read_tiles(file, core, &[(first, buf.len())])?;
             scale.apply_data(&data, first, buf)
         }
     }
+}
+
+/// Tile-compressed image `hdu`, with the tiles that hold no pixel of `runs`,
+/// each `(first pixel, count)`, left as zeros. Fails if the file is cut short
+/// before the end of a tile it needs, as cfitsio does: with
+/// `NO_COMPRESSED_TILE` if that is in the tile table, and otherwise with the
+/// status of reading the tile.
+fn read_tiles(
+    file: &FitsFile,
+    hdu: &crate::hdu::Hdu,
+    runs: &[(usize, usize)],
+) -> Result<crate::image::ImageData> {
+    let table_len = crate::tiled::Tiles::rows_len(hdu)?;
+    file.check_has(hdu.data_start, table_len, true)
+        .map_err(|_| Error::status(sys::NO_COMPRESSED_TILE))?;
+    let (bytes, local) = file.hdu_data(hdu)?;
+    crate::tiled::read_tiled_runs(&bytes, &local, runs, |offset, len| {
+        file.check_has(hdu.data_start.saturating_add(offset), len, false)
+    })
 }
 
 /// The largest scratch buffer [`read_run`] keeps for reads into a type
@@ -557,6 +575,9 @@ fn image_naxes(hdu: &FitsHdu) -> Option<Vec<usize>> {
     }
 }
 
+/// Fills a slice with an image's physical values from a pixel on.
+type ReadRun<'a, T> = Box<dyn Fn(usize, &mut [T]) -> Result<()> + 'a>;
+
 /// Read pixels and apply the HDU's `BSCALE`/`BZERO`.
 ///
 /// `runs` gives the pixels to read, each `(first pixel, count)` in the flat
@@ -564,54 +585,61 @@ fn image_naxes(hdu: &FitsHdu) -> Option<Vec<usize>> {
 /// For an uncompressed image only those pixels are read from the file. A
 /// tile-compressed image is decompressed from its own data unit, then the
 /// runs are taken from it, so they address the image, not its table.
-fn read_physical<T, R>(file: &FitsFile, hdu: &FitsHdu, runs: R) -> Result<Vec<T>>
+///
+/// Nothing is allocated for pixels a file cut short doesn't have: a header can
+/// claim any number of them.
+fn read_physical<T, I>(
+    file: &FitsFile,
+    hdu: &FitsHdu,
+    runs: impl FnOnce(&[usize]) -> Result<I>,
+) -> Result<Vec<T>>
 where
     T: FromPhysical,
-    R: FnOnce(&[usize]) -> Result<Vec<(usize, usize)>>,
+    I: IntoIterator<Item = (usize, usize)>,
 {
     use crate::hdu::HduInfo;
     let core_hdu = core_hdu(file, hdu)?;
-    let naxes = match &core_hdu.info {
-        HduInfo::Primary { naxes, .. } | HduInfo::Image { naxes, .. } => naxes,
-        HduInfo::CompressedImage { znaxes, .. } => znaxes,
+    let (naxes, plain) = match &core_hdu.info {
+        HduInfo::Primary { naxes, bitpix } | HduInfo::Image { naxes, bitpix } => (
+            naxes,
+            Some((*bitpix, crate::image::bytes_per_pixel(*bitpix)?)),
+        ),
+        HduInfo::CompressedImage { znaxes, .. } => (znaxes, None),
         _ => return Err(Error::status(sys::NOT_IMAGE)),
     };
-    let runs = runs(naxes)?;
     let pixels = pixel_count(naxes);
-    if runs.iter().any(|&(first, count)| first + count > pixels) {
-        return Err(Error::status(sys::BAD_ROW_NUM));
+    // Runs that follow on from each other are read in one go.
+    let mut joined: Vec<(usize, usize)> = Vec::new();
+    for (first, count) in runs(naxes)? {
+        if first + count > pixels {
+            return Err(Error::status(sys::BAD_ROW_NUM));
+        }
+        if let Some((_, width)) = plain {
+            file.check_has(core_hdu.data_start + first * width, count * width, false)?;
+        }
+        match joined.last_mut() {
+            Some((start, len)) if *start + *len == first => *len += count,
+            _ => joined.push((first, count)),
+        }
     }
     let (bscale, bzero) = crate::image::extract_bscale_bzero(&core_hdu.cards);
     let scale = Scale::new(bscale, bzero);
-    let mut out = vec![T::default(); runs.iter().map(|&(_, count)| count).sum()];
-    match &core_hdu.info {
-        HduInfo::Primary { bitpix, .. } | HduInfo::Image { bitpix, .. } => {
-            let mut rest = &mut out[..];
-            let mut runs = runs.iter().copied().peekable();
-            while let Some((first, mut count)) = runs.next() {
-                // Read runs that follow on from each other in one go.
-                while let Some(&(next, more)) = runs.peek() {
-                    if next != first + count {
-                        break;
-                    }
-                    count += more;
-                    runs.next();
-                }
-                let (run, tail) = rest.split_at_mut(count);
-                read_run(file, core_hdu.data_start, *bitpix, first, scale, run, false)?;
-                rest = tail;
-            }
+    let start = core_hdu.data_start;
+    let read: ReadRun<'_, T> = match plain {
+        Some((bitpix, _)) => {
+            Box::new(move |first, run| read_run(file, start, bitpix, first, scale, run, false))
         }
-        _ => {
-            let (bytes, local) = file.hdu_data(core_hdu)?;
-            let data = crate::tiled::read_tiled_image(&bytes, &local)?;
-            let mut rest = &mut out[..];
-            for &(first, count) in &runs {
-                let (run, tail) = rest.split_at_mut(count);
-                scale.apply_data(&data, first, run)?;
-                rest = tail;
-            }
+        None => {
+            let data = read_tiles(file, core_hdu, &joined)?;
+            Box::new(move |first, run| scale.apply_data(&data, first, run))
         }
+    };
+    let mut out = vec![T::default(); joined.iter().map(|&(_, count)| count).sum()];
+    let mut rest = &mut out[..];
+    for (first, count) in joined {
+        let (run, tail) = rest.split_at_mut(count);
+        read(first, run)?;
+        rest = tail;
     }
     Ok(out)
 }
@@ -786,7 +814,7 @@ impl Scale {
 fn pixel_count(naxes: &[usize]) -> usize {
     match naxes {
         [] => 0,
-        naxes => naxes.iter().product(),
+        naxes => naxes.iter().fold(1, |n, &len| n.saturating_mul(len)),
     }
 }
 
@@ -971,11 +999,6 @@ fn image_storage(file: &FitsFile, hdu: &FitsHdu) -> Result<ImageStorage> {
         }
     };
     let bytes_per_pixel = crate::image::bytes_per_pixel(bitpix)?;
-    if core.data_start + core.data_len > file.byte_len() {
-        return Err(Error::Message(format!(
-            "HDU {idx} data unit runs past the end of the file"
-        )));
-    }
     let (bscale, bzero) = crate::image::extract_bscale_bzero(&core.cards);
     Ok(ImageStorage {
         data_start: core.data_start,
@@ -1058,6 +1081,10 @@ fn write_pixels<T: ToPhysical>(
                 storage.pixel_count
             )));
         }
+        let end = storage.data_start + (first + count) * bytes_per_pixel;
+        if count > 0 && end > file.byte_len() {
+            return Err(file.cut_short("write pixels past its end"));
+        }
     }
     let mut source = data;
     for &(first, count) in runs {
@@ -1077,7 +1104,10 @@ fn write_pixels<T: ToPhysical>(
 
 /// The contiguous runs covering a region of an image with axis lengths
 /// `naxes` (`NAXIS1` first), in `NAXIS1`-fastest order.
-fn region_runs(naxes: &[usize], ranges: &[std::ops::Range<usize>]) -> Result<Vec<(usize, usize)>> {
+fn region_runs(
+    naxes: &[usize],
+    ranges: &[std::ops::Range<usize>],
+) -> Result<impl Iterator<Item = (usize, usize)>> {
     if ranges.len() != naxes.len() {
         return Err(Error::Message(format!(
             "{} ranges given for a {}-dimensional image",
@@ -1093,9 +1123,6 @@ fn region_runs(naxes: &[usize], ranges: &[std::ops::Range<usize>]) -> Result<Vec
             )));
         }
     }
-    if ranges.iter().any(|r| r.is_empty()) {
-        return Ok(Vec::new());
-    }
     let strides: Vec<usize> = naxes
         .iter()
         .scan(1usize, |stride, &len| {
@@ -1104,26 +1131,23 @@ fn region_runs(naxes: &[usize], ranges: &[std::ops::Range<usize>]) -> Result<Vec
             Some(this)
         })
         .collect();
-    let run_len = ranges[0].end - ranges[0].start;
-    let mut runs = Vec::new();
-    let mut index: Vec<usize> = ranges.iter().map(|r| r.start).collect();
-    loop {
+    let empty = ranges.is_empty() || ranges.iter().any(|r| r.is_empty());
+    let ranges = ranges.to_vec();
+    let mut next = (!empty).then(|| ranges.iter().map(|r| r.start).collect::<Vec<usize>>());
+    Ok(std::iter::from_fn(move || {
+        let mut index = next.take()?;
         let first = index.iter().zip(&strides).map(|(i, s)| i * s).sum();
-        runs.push((first, run_len));
         // Advance the outer axes like an odometer; axis 1 is the run itself.
-        let mut axis = 1;
-        loop {
-            if axis == ranges.len() {
-                return Ok(runs);
-            }
+        for axis in 1..ranges.len() {
             index[axis] += 1;
             if index[axis] < ranges[axis].end {
+                next = Some(index);
                 break;
             }
             index[axis] = ranges[axis].start;
-            axis += 1;
         }
-    }
+        Some((first, ranges[0].len()))
+    }))
 }
 
 /// The image's axis lengths, `NAXIS1` first.
@@ -1181,8 +1205,9 @@ macro_rules! impl_write_image {
             ) -> Result<()> {
                 file.check_writable()?;
                 let naxes = naxes(file, hdu)?;
-                let runs = region_runs(&naxes, trim_absent_axes(naxes.len(), ranges))?;
-                let count: usize = runs.iter().map(|&(_, n)| n).sum();
+                let ranges = trim_absent_axes(naxes.len(), ranges);
+                let runs = region_runs(&naxes, ranges)?;
+                let count: usize = ranges.iter().map(|r| r.len()).product();
                 if data.len() < count {
                     return Err(Error::Message(format!(
                         "{} values given for a region of {count} pixels",
@@ -1190,7 +1215,7 @@ macro_rules! impl_write_image {
                     )));
                 }
                 let storage = image_storage(file, hdu)?;
-                write_pixels(file, &storage, &runs, &data[..count])
+                write_pixels(file, &storage, &runs.collect::<Vec<_>>(), &data[..count])
             }
         }
     )*};
@@ -1840,6 +1865,26 @@ mod tests {
         let mut ints = [0i32; 2];
         hdu.read_group_params(&f, 3, 0, &mut ints).unwrap();
         assert_eq!(ints, [24, 25]);
+    }
+
+    #[test]
+    fn groups_of_a_file_cut_short_read_as_far_as_they_go() {
+        // Two groups of 8 floats, and the third's parameters.
+        let bytes = groups_file().0.into_bytes().unwrap();
+        let f = FitsFile::from_bytes(&bytes[..2880 + 2 * 32 + 8]).unwrap();
+        let hdu = f.primary_hdu().unwrap();
+        let mut params = [0f32; 6];
+        hdu.read_group_params(&f, 0, 0, &mut params).unwrap();
+        assert_eq!(params, [0.0, 1.0, 8.0, 9.0, 16.0, 17.0]);
+        hdu.read_group_data(&f, 1, 0, &mut params).unwrap();
+        let missing = [
+            hdu.read_group_params(&f, 1, 0, &mut params),
+            hdu.read_group_data(&f, 2, 0, &mut params),
+        ];
+        assert_eq!(
+            missing.map(|read| status(read.unwrap_err())),
+            [sys::READ_ERROR; 2]
+        );
     }
 
     #[test]

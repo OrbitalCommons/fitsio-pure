@@ -662,6 +662,42 @@ impl TileGrid {
             .collect()
     }
 
+    /// Whether each tile holds any pixel of `runs`, each `(first pixel,
+    /// count)` in the flat image and inside it.
+    #[cfg(feature = "compat")]
+    fn holding(&self, runs: &[(usize, usize)]) -> Vec<bool> {
+        let mut holds = alloc::vec![false; self.len()];
+        for &(first, count) in runs.iter().filter(|&&(_, count)| count > 0) {
+            self.mark(self.dims.len() - 1, first..first + count, &mut holds);
+        }
+        holds
+    }
+
+    /// Mark in `holds`, the tiles of a slice of the image along its axes up to
+    /// `ax`, those that hold any of `pixels`, which isn't empty.
+    ///
+    /// Whole slices along `ax` are marked together, so the cost depends on the
+    /// tiles and not on the pixels, of which a header can claim any number.
+    #[cfg(feature = "compat")]
+    fn mark(&self, ax: usize, pixels: Range<usize>, holds: &mut [bool]) {
+        let slice: usize = self.dims[..ax].iter().product();
+        let slice_tiles: usize = self.counts[..ax].iter().product();
+        let first_tile = |at: usize| at / self.tile[ax] * slice_tiles;
+        let (first, last) = (pixels.start / slice, (pixels.end - 1) / slice);
+        let (from, to) = (pixels.start % slice, (pixels.end - 1) % slice + 1);
+        if ax == 0 {
+            holds[first_tile(first)..first_tile(last) + 1].fill(true);
+        } else if first == last {
+            self.mark(ax - 1, from..to, &mut holds[first_tile(first)..]);
+        } else {
+            self.mark(ax - 1, from..slice, &mut holds[first_tile(first)..]);
+            if last - first > 1 {
+                holds[first_tile(first + 1)..first_tile(last - 1) + slice_tiles].fill(true);
+            }
+            self.mark(ax - 1, 0..to, &mut holds[first_tile(last)..]);
+        }
+    }
+
     /// The tiles overlapping the box `bounds`, in table order.
     fn overlapping(&self, bounds: &[Range<usize>]) -> Vec<usize> {
         if bounds.iter().any(|r| r.is_empty()) {
@@ -809,23 +845,37 @@ pub fn read_tiled_image(fits_data: &[u8], hdu: &Hdu) -> Result<ImageData> {
         return Err(Error::InvalidHeader("not a compressed image HDU"));
     };
     let kind = Kind::from_zbitpix(*zbitpix)?;
-    let total_pixels = checked_pixels(hdu)?;
-    if total_pixels == 0 {
+    if checked_pixels(hdu)? == 0 {
         return Ok(kind.decode_be(&[]));
     }
 
     let rows = in_data(fits_data, hdu.data_start, 0, Tiles::rows_len(hdu)?)?;
     let tiles = Tiles::new(hdu, rows)?;
-    let bytes =
-        |_row: usize, offset: usize, len: usize| in_data(fits_data, hdu.data_start, offset, len);
-    Ok(match kind {
-        Kind::U8 => ImageData::U8(tiles.scatter(total_pixels, &bytes)?),
-        Kind::I16 => ImageData::I16(tiles.scatter(total_pixels, &bytes)?),
-        Kind::I32 => ImageData::I32(tiles.scatter(total_pixels, &bytes)?),
-        Kind::I64 => ImageData::I64(tiles.scatter(total_pixels, &bytes)?),
-        Kind::F32 => ImageData::F32(tiles.scatter(total_pixels, &bytes)?),
-        Kind::F64 => ImageData::F64(tiles.scatter(total_pixels, &bytes)?),
-    })
+    tiles.image(fits_data, &|_| true)
+}
+
+/// [`read_tiled_image`] of the pixels `runs`, each `(first pixel, count)` in
+/// the flat image, decoding only the tiles that hold them: the other tiles'
+/// pixels are zeros, for the caller not to use. `present(offset, len)` fails
+/// if any of those bytes of the data unit, which hold a tile, aren't there.
+#[cfg(feature = "compat")]
+pub(crate) fn read_tiled_runs<E: From<Error>>(
+    fits_data: &[u8],
+    hdu: &Hdu,
+    runs: &[(usize, usize)],
+    present: impl Fn(usize, usize) -> core::result::Result<(), E>,
+) -> core::result::Result<ImageData, E> {
+    if checked_pixels(hdu)? == 0 {
+        return Ok(read_tiled_image(fits_data, hdu)?);
+    }
+    let rows = in_data(fits_data, hdu.data_start, 0, Tiles::rows_len(hdu)?)?;
+    let tiles = Tiles::new(hdu, rows)?;
+    let wanted = tiles.grid.holding(runs);
+    for row in (0..wanted.len()).filter(|&row| wanted[row]) {
+        let span = tiles.span(row)?;
+        present(span.offset, span.len)?;
+    }
+    Ok(tiles.image(fits_data, &|row| wanted[row])?)
 }
 
 /// `len` bytes at `offset` into the data unit that starts at `start`.
@@ -1131,21 +1181,45 @@ impl<'a> Tiles<'a> {
         }
     }
 
-    /// Decodes every tile and scatters it into a flat image of
-    /// `total_pixels`.
+    /// The whole image, from the file's bytes, with the tiles at the table
+    /// rows that aren't `wanted` left as zeros.
+    fn image(
+        &self,
+        fits_data: &[u8],
+        wanted: &(dyn Fn(usize) -> bool + Sync),
+    ) -> Result<ImageData> {
+        let start = self.hdu.data_start;
+        let bytes = |_row: usize, offset: usize, len: usize| in_data(fits_data, start, offset, len);
+        Ok(match self.kind {
+            Kind::U8 => ImageData::U8(self.scatter(&bytes, wanted)?),
+            Kind::I16 => ImageData::I16(self.scatter(&bytes, wanted)?),
+            Kind::I32 => ImageData::I32(self.scatter(&bytes, wanted)?),
+            Kind::I64 => ImageData::I64(self.scatter(&bytes, wanted)?),
+            Kind::F32 => ImageData::F32(self.scatter(&bytes, wanted)?),
+            Kind::F64 => ImageData::F64(self.scatter(&bytes, wanted)?),
+        })
+    }
+
+    /// Decodes the tiles at the table rows `wanted` and scatters them into a
+    /// flat image, zeros elsewhere.
     ///
     /// Reassembly is a scatter rather than an append because a tile is a
     /// rectangle: appending is only correct in the special case
     /// `ZTILE1 == ZNAXIS1`, where a tile happens to span whole image rows.
-    fn scatter<T: TileValue>(&self, total_pixels: usize, bytes: &TileBytes<'_>) -> Result<Vec<T>> {
+    fn scatter<T: TileValue>(
+        &self,
+        bytes: &TileBytes<'_>,
+        wanted: &(dyn Fn(usize) -> bool + Sync),
+    ) -> Result<Vec<T>> {
         let rows = self.grid.len();
-        let mut output = try_zeroed(total_pixels)?;
+        let mut output = try_zeroed(checked_pixels(self.hdu)?)?;
         // Each band of the output is filled by its own run of tiles, so bands
         // decode independently (in parallel with the `parallel` feature).
         let (band_len, tiles_per_band) = self.grid.bands();
         crate::par::try_chunks_mut(&mut output, band_len, |start, band| {
             let first = start / band_len * tiles_per_band;
-            for row in first..(first + tiles_per_band).min(rows) {
+            let band_rows = first..(first + tiles_per_band).min(rows);
+            for row in band_rows.filter(|&row| wanted(row)) {
                 let values = T::take(self.decode(row, bytes)?)
                     .ok_or(Error::DecompressionError("tile decoded to the wrong type"))?;
                 self.grid.blit(row, &values, band, start);
@@ -1626,6 +1700,52 @@ impl TileQuant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn runs_mark_the_tiles_that_hold_their_pixels() {
+        let grids: [(&[usize], &[usize]); 5] = [
+            (&[11], &[4]),
+            (&[7, 5], &[3, 2]),
+            (&[1, 6], &[1, 4]),
+            (&[5, 4, 3], &[2, 3, 2]),
+            (&[3, 1, 4, 2], &[3, 1, 3, 1]),
+        ];
+        for (dims, tile) in grids {
+            let grid = TileGrid::new(dims, tile);
+            let pixels: usize = dims.iter().product();
+            let tile_of = |pixel: usize| {
+                let (mut rest, mut stride, mut index) = (pixel, 1, 0);
+                for ax in 0..dims.len() {
+                    index += rest % dims[ax] / tile[ax] * stride;
+                    rest /= dims[ax];
+                    stride *= grid.counts[ax];
+                }
+                index
+            };
+            for first in 0..pixels {
+                for count in 0..=pixels - first {
+                    let mut expected = alloc::vec![false; grid.len()];
+                    (first..first + count).for_each(|pixel| expected[tile_of(pixel)] = true);
+                    let held = grid.holding(&[(first, count)]);
+                    assert_eq!(held, expected, "{dims:?} {tile:?} {first} {count}");
+                }
+            }
+        }
+    }
+
+    /// Walking the pixels a header claims would take hours.
+    #[cfg(feature = "compat")]
+    #[test]
+    fn marking_tiles_costs_nothing_per_pixel_claimed() {
+        const HUGE: usize = 1 << 50;
+        for dims in [&[1, HUGE][..], &[1, 1, HUGE], &[2, HUGE, 2]] {
+            let grid = TileGrid::new(dims, dims);
+            let pixels = dims.iter().product();
+            assert_eq!(grid.holding(&[(0, pixels)]), [true]);
+            assert_eq!(grid.holding(&[(1, pixels - 1)]), [true]);
+        }
+    }
 
     #[test]
     fn test_rice_params() {

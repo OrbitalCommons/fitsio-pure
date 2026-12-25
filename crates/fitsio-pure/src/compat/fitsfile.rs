@@ -41,6 +41,13 @@ pub enum FileOpenMode {
 /// This holds for files opened with [`FitsFile::edit`] or created with
 /// [`FitsFile::create`] as well as those edited in place.
 ///
+/// A file cut short partway through its last HDU's data opens, as it does with
+/// cfitsio, and its headers and the data that is there read normally. Reading
+/// any data that is missing fails, with cfitsio's `END_OF_FILE` or
+/// `READ_ERROR`. Keys and the data that is there can be changed, but adding an
+/// HDU or rows, or writing data where the file has none, is an error: cfitsio
+/// makes up zeros for what is missing.
+///
 /// The parse cache is a [`OnceLock`], so `&FitsFile` is `Sync` and one open
 /// file can be shared across threads (reading every column of a table in
 /// parallel, say) instead of reopening and reparsing the file per thread.
@@ -545,12 +552,15 @@ impl FitsFile {
             return Ok(cached);
         }
         let parsed = match &self.storage {
-            Storage::Memory(data) => crate::hdu::parse_fits(data)?,
+            Storage::Memory(data) => crate::hdu::parse_cut_fits_headers(data.len(), |at, buf| {
+                buf.copy_from_slice(&data[at..at + buf.len()]);
+                Ok(())
+            })?,
             Storage::Disk {
                 file, index: None, ..
-            } => {
-                crate::hdu::parse_fits_headers(file.len(), |at, buf| file.read_sparse_at(at, buf))?
-            }
+            } => crate::hdu::parse_cut_fits_headers(file.len(), |at, buf| {
+                file.read_sparse_at(at, buf)
+            })?,
             Storage::Disk { .. } => {
                 let count = self.walked()?.spans.len();
                 crate::hdu::FitsData {
@@ -680,12 +690,16 @@ impl FitsFile {
     /// doesn't, and then can't find the HDU it adds. Nothing but zeros or
     /// nothing but blanks after the last HDU is filler, which the new one
     /// replaces. Fails if the file has any other bytes there, which cfitsio
-    /// overwrites.
+    /// overwrites, or ends partway through the last HDU's data, which cfitsio
+    /// then fills in with zeros.
     fn append_hdu(&mut self, header: &[u8], data_len: usize) -> Result<()> {
         self.check_current()?;
         let last = self.parsed()?.hdus.last().expect("a file has an HDU");
         let start = last.data_start + padded_byte_len(last.data_len);
         let len = self.storage.len();
+        if last.data_start + last.data_len > len {
+            return Err(self.cut_short("add an HDU"));
+        }
         let filler = if len > start {
             self.storage
                 .only_byte_from(start)?
@@ -703,6 +717,16 @@ impl FitsFile {
             0
         };
         self.write_new_hdu(start, filler, header, data_len)
+    }
+
+    /// The error for a change that can't be made to a file that ends partway
+    /// through its last HDU's data without making up the missing data.
+    pub(crate) fn cut_short(&self, change: &str) -> Error {
+        Error::Message(format!(
+            "can't {change}: the file is cut short, ending at byte {}, before the end of its \
+             last HDU's data",
+            self.byte_len()
+        ))
     }
 
     /// Write an HDU with `header` and a zeroed data unit of `data_len` bytes,
@@ -850,16 +874,23 @@ impl FitsFile {
         self.storage.read_at(offset, buf, true)
     }
 
-    /// The bytes holding `hdu`'s data unit, and `hdu` with its offsets into
-    /// them. That is the whole file when it is already in memory; otherwise
-    /// just the data unit is read from disk, so memory scales with the HDU
-    /// rather than the file.
+    /// Fail as a read of the `len` bytes from `offset` would if the file
+    /// doesn't have them all (see [`Storage::check_has`]), for checking before
+    /// allocating what a header says they take.
+    pub(crate) fn check_has(&self, offset: usize, len: usize, scattered: bool) -> Result<()> {
+        self.storage.check_has(offset, len, scattered)
+    }
+
+    /// The bytes holding `hdu`'s data unit, as far as the file has it, and
+    /// `hdu` with its offsets into them. That is the whole file when it is
+    /// already in memory; otherwise just the data unit is read from disk, so
+    /// memory scales with the HDU rather than the file.
     ///
-    /// From disk, the data unit's block padding is read too, as far as the
-    /// file has it. Some writers read `PCOUNT` as the size of the heap from
-    /// `THEAP`, not, as the standard has it, of the gap and the heap, so a
-    /// heap after a gap can run past the data unit the standard computes and
-    /// into its padding. It reads as it does from the whole file.
+    /// From disk, the data unit's block padding is read too. Some writers read
+    /// `PCOUNT` as the size of the heap from `THEAP`, not, as the standard has
+    /// it, of the gap and the heap, so a heap after a gap can run past the data
+    /// unit the standard computes and into its padding. It reads as it does
+    /// from the whole file.
     pub(crate) fn hdu_data<'a>(
         &'a self,
         hdu: &'a crate::hdu::Hdu,
@@ -869,7 +900,7 @@ impl FitsFile {
         }
         let padded = padded_byte_len(hdu.data_len);
         let len = padded.min(self.byte_len().saturating_sub(hdu.data_start));
-        let mut data = vec![0u8; len.max(hdu.data_len)];
+        let mut data = vec![0u8; len];
         self.read_at(hdu.data_start, &mut data)?;
         let mut local = hdu.clone();
         local.header_start = 0;
@@ -1996,17 +2027,190 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn open_reads_a_truncated_data_unit_as_an_error() {
+    /// `check` on a file of `bytes`, opened in every way.
+    fn opened_every_way(bytes: &[u8], check: impl Fn(FitsFile)) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("truncated.fits");
+        let path = dir.path().join("f.fits");
+        for open in [FitsFile::open, FitsFile::edit, FitsFile::edit_in_place] {
+            std::fs::write(&path, bytes).unwrap();
+            check(open(&path).unwrap());
+        }
+        check(FitsFile::from_bytes(bytes).unwrap());
+    }
+
+    fn missing<T: std::fmt::Debug>(read: Result<T>) -> bool {
+        matches!(read, Err(Error::Fits(e)) if [107, 108].contains(&e.status))
+    }
+
+    #[test]
+    fn a_file_cut_short_reads_what_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.fits");
         two_image_file(&path);
         let bytes = std::fs::read(&path).unwrap();
-        // Keep the primary HDU and image A's header, and cut A's data short.
-        let parsed = crate::hdu::parse_fits(&bytes).unwrap();
-        let cut = parsed.hdus[1].data_start + 10;
-        std::fs::write(&path, &bytes[..cut]).unwrap();
-        assert!(FitsFile::open(&path).is_err());
+        let start = crate::hdu::parse_fits(&bytes).unwrap().hdus[1].data_start;
+        // Five of image A's pixels, and half of the sixth.
+        opened_every_way(&bytes[..start + 11], |f| {
+            assert_eq!(f.num_hdus().unwrap(), 2);
+            assert_eq!(f.hdu(0).unwrap().read_key::<i64>(&f, "NAXIS").unwrap(), 0);
+            let a = f.hdu("A").unwrap();
+            assert_eq!(a.read_key::<i64>(&f, "BITPIX").unwrap(), 16);
+            let whole: Vec<u16> = FitsFile::from_bytes(&bytes[..])
+                .and_then(|f| f.hdu("A")?.read_section(&f, 0, 5))
+                .unwrap();
+            assert_eq!(a.read_section::<Vec<u16>>(&f, 0, 5).unwrap(), whole);
+            assert!(missing(a.read_section::<Vec<u16>>(&f, 0, 6)));
+            assert!(missing(a.read_image::<Vec<u16>>(&f)));
+            assert!(missing(a.read_image::<Vec<f64>>(&f)));
+            let mut buf = [0u16; 6];
+            let read = crate::compat::images::ReadImageIntoBuffer::read_section_into_buffer;
+            assert!(missing(read(&f, &a, 0, &mut buf)));
+        });
+    }
+
+    /// `file`'s last header, with each `(keyword, value)` of `lies` changed,
+    /// and `kept` bytes of the data after it.
+    fn lying(mut file: Vec<u8>, lies: &[(&str, &str)], kept: usize) -> Vec<u8> {
+        let last = crate::hdu::parse_fits(&file).unwrap().hdus.pop().unwrap();
+        for (keyword, value) in lies {
+            let card = file[last.header_start..last.data_start]
+                .chunks_mut(80)
+                .find(|card| card.starts_with(format!("{keyword:<8}=").as_bytes()))
+                .unwrap();
+            card[10..30].copy_from_slice(format!("{value:>20}").as_bytes());
+        }
+        file.truncate(last.data_start + kept);
+        file
+    }
+
+    /// A header claiming petabytes of data the file doesn't have costs no more
+    /// than what is there: allocating what it claims would abort.
+    #[test]
+    fn a_header_claiming_too_much_data_allocates_nothing_for_it() {
+        const HUGE: &str = "400000000000";
+        let mut f = FitsFile::create_in_memory().unwrap();
+        let desc = ImageDescription {
+            data_type: ImageType::Double,
+            dimensions: &[4, 5],
+        };
+        let hdu = f.create_image("LAST", &desc).unwrap();
+        hdu.write_image(&mut f, &[1.5f64; 20]).unwrap();
+        let image = lying(f.into_bytes().unwrap(), &[("NAXIS2", HUGE)], 100);
+        opened_every_way(&image, |mut f| {
+            let hdu = f.hdu("LAST").unwrap();
+            let rows = 400_000_000_000;
+            assert_eq!(hdu.read_row::<Vec<f64>>(&f, 1).unwrap(), [1.5; 5]);
+            assert!(missing(hdu.read_image::<Vec<f64>>(&f)));
+            assert!(missing(hdu.read_image::<Vec<f32>>(&f)));
+            assert!(missing(hdu.read_rows::<Vec<f64>>(&f, 0, rows)));
+            for columns in [0..1, 0..5] {
+                let region = [&columns, &(0..rows)];
+                assert!(missing(hdu.read_region::<Vec<f64>>(&f, &region)));
+                assert!(hdu.write_region(&mut f, &region, &[0f64; 9]).is_err());
+            }
+        });
+
+        let mut f = FitsFile::create_in_memory().unwrap();
+        let columns = ["A", "B"].map(|name| {
+            crate::compat::tables::ColumnDescription::new(name)
+                .with_type(crate::compat::tables::ColumnDataType::Int)
+                .create()
+                .unwrap()
+        });
+        let hdu = f.create_table("LAST", &columns).unwrap();
+        hdu.write_col(&mut f, "A", &[1i32, 2, 3]).unwrap();
+        let table = f.into_bytes().unwrap();
+        // The third row's A, but not its B.
+        opened_every_way(&lying(table, &[("NAXIS2", HUGE)], 20), |mut f| {
+            let hdu = f.hdu("LAST").unwrap();
+            assert_eq!(
+                hdu.read_col_range::<i32>(&f, "A", &(0..3)).unwrap(),
+                [1, 2, 3]
+            );
+            assert!(missing(hdu.read_col_range::<i32>(&f, "B", &(0..3))));
+            assert!(missing(hdu.read_col::<i32>(&f, "A")));
+            assert!(missing(hdu.read_col::<f64>(&f, "A")));
+            assert!(hdu
+                .write_col_range(&mut f, "B", &[1, 2, 3], &(0..3))
+                .is_err());
+        });
+    }
+
+    /// Each tile of a compressed image reads if its bytes are there.
+    #[test]
+    fn a_compressed_image_cut_short_reads_the_tiles_it_has() {
+        let pixels: Vec<i32> = (0..40 * 30).map(|i| i * i % 7919).collect();
+        let tiles = crate::compress::TileCompression::new(crate::compress::Algorithm::Gzip)
+            .tile_dims(&[16, 7]);
+        let image = crate::compress::compress_image_hdu(&[40, 30], &pixels[..], &tiles, &[]);
+        let mut bytes = FitsFile::create_in_memory().unwrap().into_bytes().unwrap();
+        bytes.extend(image.unwrap());
+        let hdu = crate::hdu::parse_fits(&bytes).unwrap().hdus.pop().unwrap();
+        let data_len = hdu.data_len;
+        for kept in (0..data_len).step_by(97).chain([data_len]) {
+            let cut = &bytes[..hdu.data_start + kept];
+            opened_every_way(cut, |f| {
+                let hdu = f.hdu(1).unwrap();
+                let whole = hdu.read_image::<Vec<i32>>(&f);
+                assert_eq!(whole.is_ok(), kept == data_len);
+                let mut read = 0;
+                for (y, x) in (0..30).step_by(5).flat_map(|y| [(y, 3), (y, 20), (y, 39)]) {
+                    let pixel = hdu.read_region::<Vec<i32>>(&f, &[&(x..x + 1), &(y..y + 1)]);
+                    match pixel {
+                        Ok(pixel) => {
+                            read += 1;
+                            assert_eq!(pixel, [pixels[y * 40 + x]]);
+                        }
+                        Err(Error::Fits(e)) => assert!([107, 108, 415].contains(&e.status)),
+                        Err(e) => panic!("{e:?}"),
+                    }
+                }
+                assert!(read > 0 || kept < data_len / 2, "{kept}");
+            });
+        }
+    }
+
+    /// Changes to a file cut short leave what is missing missing.
+    #[test]
+    fn a_file_cut_short_is_changed_only_where_it_has_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.fits");
+        two_image_file(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        let start = crate::hdu::parse_fits(&bytes).unwrap().hdus[1].data_start;
+        let cut = &bytes[..start + 11];
+        for edit in [FitsFile::edit, FitsFile::edit_in_place] {
+            std::fs::write(&path, cut).unwrap();
+            let mut f = edit(&path).unwrap();
+            let a = f.hdu("A").unwrap();
+            let desc = ImageDescription {
+                data_type: ImageType::Short,
+                dimensions: &[2],
+            };
+            let cut_short = |e: Error| e.to_string().contains("cut short");
+            assert!(f.create_image("NEW", &desc).is_err_and(cut_short));
+            assert!(f.create_table("NEW", &[]).is_err_and(cut_short));
+            let written = a.write_section(&mut f, 3, 6, &[1u16, 2, 3]);
+            assert!(written.is_err_and(cut_short));
+            let written = a.write_region(&mut f, &[&(0..2), &(0..2)], &[1u16; 4]);
+            assert!(written.is_err_and(cut_short));
+            f.flush().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), cut);
+
+            a.write_section(&mut f, 3, 5, &[1u16, 2]).unwrap();
+            // Enough keys to give both headers another block.
+            for (hdu, i) in (0..50).flat_map(|i| [(0, i), (1, i)]) {
+                let hdu = f.hdu(hdu).unwrap();
+                hdu.write_key(&mut f, &format!("KEY{i}"), i as i64).unwrap();
+            }
+            f.flush().unwrap();
+            let f = FitsFile::open(&path).unwrap();
+            assert_eq!(f.byte_len(), cut.len() + 2 * 2880);
+            let a = f.hdu("A").unwrap();
+            assert_eq!(a.read_key::<i64>(&f, "KEY49").unwrap(), 49);
+            assert_eq!(a.read_section::<Vec<u16>>(&f, 3, 5).unwrap(), [1, 2]);
+            assert!(missing(a.read_section::<Vec<u16>>(&f, 3, 6)));
+        }
     }
 
     #[test]

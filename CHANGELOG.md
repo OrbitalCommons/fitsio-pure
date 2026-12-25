@@ -22,8 +22,15 @@ Welcome to new contributor Christoph Deil (@cdeil), who added the one-pass table
 
 - **compat: writing headers and adding HDUs is faster.** Changing one HDU no longer parses the file's other headers again. Creating 500 small images in one file takes 5 ms instead of 486 ms, and 5,000 `write_key` calls on a 50-HDU file 219 ms instead of 1,143 ms.
 
+- **compat: a section, row or region of a tile-compressed image decodes only the tiles it overlaps,** so damage to other tiles no longer makes it fail, as with cfitsio.
+
 ### Fixed
 
+- **compat: a file that ends partway through its last HDU's data opens, as it does with cfitsio,** with `open`, `edit`, `edit_in_place` and `from_bytes`. Before, none of its HDUs could be read, or, with `edit`, changed.
+  - Headers and the data that is there read normally. Reading missing data fails with cfitsio's status, `END_OF_FILE` (107) or `READ_ERROR` (108), or `NO_COMPRESSED_TILE` (415) if a compressed image's tile table is cut short. A header that claims far more data than the file has costs no memory.
+  - cfitsio also fails to read data that is there if the 2880-byte record holding it isn't whole. That data reads here.
+  - Keys, and the data that is there, can be changed. Writing data where the file has none, or adding rows or an HDU after it, is an error that leaves the file as it was. cfitsio fills in zeros for the missing data there, or writes an HDU that nothing can find.
+  - The core readers, such as `parse_fits`, still refuse these files.
 - **compat: writing rows past the end of the last table no longer panics when the file lacks the padding of its last block.** The file is padded as the table grows.
 - **compat: `create_image`, `create_table` and `create_ascii_table` never return an HDU that isn't in the file.** On a file whose last HDU lacks its block padding, they returned an earlier HDU, and the new one was written where neither fitsio-pure nor cfitsio could find it, as cfitsio also does. The last HDU is now padded first, which gives the bytes cfitsio writes when the padding is there. Only zeros, or only blanks, after the last HDU are filler, which the new HDU replaces: the file now ends where it does. On a file with any other bytes there, which cfitsio overwrites, they now fail and leave the file as it was.
 - **compat: `FitsFile::edit` refuses a write-protected file, as cfitsio and `edit_in_place` do,** with status 104 (`FILE_NOT_OPENED`). It opened one, and saving replaced it, as that needs only permission to write to its directory. Make the file writable first to edit it.

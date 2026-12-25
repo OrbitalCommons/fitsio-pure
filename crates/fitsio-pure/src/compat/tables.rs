@@ -858,16 +858,24 @@ fn read_column(
     if first + count > naxis2 {
         return Err(crate::error::Error::InvalidValue.into());
     }
-    let mut bytes = vec![0u8; count * naxis1];
-    file.read_at(core_hdu.data_start + first * naxis1, &mut bytes)?;
     let layout = file.table_layout(idx)?;
+    let (column, offset) = (&layout.columns[col_idx], layout.offsets[col_idx]);
+    if offset + column.byte_width > naxis1 {
+        return Err(Error::status(sys::BAD_ROW_WIDTH));
+    }
+    // From the column's first cell to its last, so that a file cut short
+    // after them still reads. Checked before allocating, as a header can
+    // claim any number of rows.
+    let len = match count {
+        0 => 0,
+        _ => (count - 1) * naxis1 + column.byte_width,
+    };
+    let start = core_hdu.data_start + first * naxis1 + offset;
+    file.check_has(start, len, column.byte_width != naxis1)?;
+    let mut bytes = vec![0u8; len];
+    file.read_at(start, &mut bytes)?;
     Ok(crate::bintable::read_column_cells(
-        &bytes,
-        0,
-        naxis1,
-        count,
-        &layout.columns[col_idx],
-        layout.offsets[col_idx],
+        &bytes, 0, naxis1, count, column, 0,
     )?)
 }
 
@@ -1104,6 +1112,9 @@ fn write_col_inner(
         grow_table(file, idx, first_row + rows)?;
     }
     let width = column.byte_width;
+    if rows > 0 && column_start + (first_row + rows - 1) * naxis1 + width > file.byte_len() {
+        return Err(file.cut_short("write rows past its end"));
+    }
     for start in (0..rows).step_by(rows_per_write(naxis1, width)) {
         let written = start..rows.min(start + rows_per_write(naxis1, width));
         let first_cell = column_start + (first_row + start) * naxis1;
@@ -1142,7 +1153,13 @@ fn rows_per_write(naxis1: usize, width: usize) -> usize {
 ///
 /// The file's parse is updated to match rather than redone, so appending a
 /// row at a time costs the row, not a parse of the file.
+///
+/// Fails if the file is cut short in the table's data.
 fn grow_table(file: &mut FitsFile, idx: usize, rows: usize) -> Result<()> {
+    let hdu = file.hdu_at(idx)?;
+    if hdu.data_start + hdu.data_len > file.byte_len() {
+        return Err(file.cut_short("add rows"));
+    }
     file.change_layout(|storage, parsed| {
         let (hdus, later) = parsed.hdus.split_at_mut(idx + 1);
         let hdu = &mut hdus[idx];
@@ -1336,7 +1353,9 @@ pub(crate) fn read_bits(
     // Read only the rows the bits are in.
     let (span_start, _) = column.locate(start);
     let (span_end, _) = column.locate(end - 1);
-    let mut span = vec![0u8; span_end + 1 - span_start];
+    let span_len = span_end + 1 - span_start;
+    file.check_has(span_start, span_len, true)?;
+    let mut span = vec![0u8; span_len];
     file.read_at(span_start, &mut span)?;
     for (bit, out) in (start..end).zip(out) {
         let (byte, mask) = column.locate(bit);
@@ -1367,6 +1386,9 @@ pub(crate) fn write_bits(
     let rows = end.div_ceil(8).div_ceil(column.bytes_per_row);
     if rows > column.naxis2 {
         grow_table(file, column.idx, rows)?;
+    }
+    if column.locate(end - 1).0 >= file.byte_len() {
+        return Err(file.cut_short("write bits past its end"));
     }
     let bits_per_row = column.bytes_per_row * 8;
     let bits_per_write = rows_per_write(column.naxis1, column.bytes_per_row) * bits_per_row;
