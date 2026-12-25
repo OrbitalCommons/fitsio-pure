@@ -667,25 +667,35 @@ impl TileGrid {
     #[cfg(feature = "compat")]
     fn holding(&self, runs: &[(usize, usize)]) -> Vec<bool> {
         let mut holds = alloc::vec![false; self.len()];
-        let (width, tile_width) = (self.dims[0], self.tile[0]);
-        for &(first, count) in runs {
-            let (mut at, end) = (first, first + count);
-            // One row of the image at a time.
-            while at < end {
-                let x = at % width;
-                let len = (width - x).min(end - at);
-                let (mut higher, mut stride, mut index) = (at / width, self.counts[0], 0);
-                for ax in 1..self.dims.len() {
-                    index += higher % self.dims[ax] / self.tile[ax] * stride;
-                    higher /= self.dims[ax];
-                    stride *= self.counts[ax];
-                }
-                let tiles = index + x / tile_width..index + (x + len - 1) / tile_width + 1;
-                holds[tiles].fill(true);
-                at += len;
-            }
+        for &(first, count) in runs.iter().filter(|&&(_, count)| count > 0) {
+            self.mark(self.dims.len() - 1, first..first + count, &mut holds);
         }
         holds
+    }
+
+    /// Mark in `holds`, the tiles of a slice of the image along its axes up to
+    /// `ax`, those that hold any of `pixels`, which isn't empty.
+    ///
+    /// Whole slices along `ax` are marked together, so the cost depends on the
+    /// tiles and not on the pixels, of which a header can claim any number.
+    #[cfg(feature = "compat")]
+    fn mark(&self, ax: usize, pixels: Range<usize>, holds: &mut [bool]) {
+        let slice: usize = self.dims[..ax].iter().product();
+        let slice_tiles: usize = self.counts[..ax].iter().product();
+        let first_tile = |at: usize| at / self.tile[ax] * slice_tiles;
+        let (first, last) = (pixels.start / slice, (pixels.end - 1) / slice);
+        let (from, to) = (pixels.start % slice, (pixels.end - 1) % slice + 1);
+        if ax == 0 {
+            holds[first_tile(first)..first_tile(last) + 1].fill(true);
+        } else if first == last {
+            self.mark(ax - 1, from..to, &mut holds[first_tile(first)..]);
+        } else {
+            self.mark(ax - 1, from..slice, &mut holds[first_tile(first)..]);
+            if last - first > 1 {
+                holds[first_tile(first + 1)..first_tile(last - 1) + slice_tiles].fill(true);
+            }
+            self.mark(ax - 1, 0..to, &mut holds[first_tile(last)..]);
+        }
     }
 
     /// The tiles overlapping the box `bounds`, in table order.
@@ -1690,6 +1700,52 @@ impl TileQuant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn runs_mark_the_tiles_that_hold_their_pixels() {
+        let grids: [(&[usize], &[usize]); 5] = [
+            (&[11], &[4]),
+            (&[7, 5], &[3, 2]),
+            (&[1, 6], &[1, 4]),
+            (&[5, 4, 3], &[2, 3, 2]),
+            (&[3, 1, 4, 2], &[3, 1, 3, 1]),
+        ];
+        for (dims, tile) in grids {
+            let grid = TileGrid::new(dims, tile);
+            let pixels: usize = dims.iter().product();
+            let tile_of = |pixel: usize| {
+                let (mut rest, mut stride, mut index) = (pixel, 1, 0);
+                for ax in 0..dims.len() {
+                    index += rest % dims[ax] / tile[ax] * stride;
+                    rest /= dims[ax];
+                    stride *= grid.counts[ax];
+                }
+                index
+            };
+            for first in 0..pixels {
+                for count in 0..=pixels - first {
+                    let mut expected = alloc::vec![false; grid.len()];
+                    (first..first + count).for_each(|pixel| expected[tile_of(pixel)] = true);
+                    let held = grid.holding(&[(first, count)]);
+                    assert_eq!(held, expected, "{dims:?} {tile:?} {first} {count}");
+                }
+            }
+        }
+    }
+
+    /// Walking the pixels a header claims would take hours.
+    #[cfg(feature = "compat")]
+    #[test]
+    fn marking_tiles_costs_nothing_per_pixel_claimed() {
+        const HUGE: usize = 1 << 50;
+        for dims in [&[1, HUGE][..], &[1, 1, HUGE], &[2, HUGE, 2]] {
+            let grid = TileGrid::new(dims, dims);
+            let pixels = dims.iter().product();
+            assert_eq!(grid.holding(&[(0, pixels)]), [true]);
+            assert_eq!(grid.holding(&[(1, pixels - 1)]), [true]);
+        }
+    }
 
     #[test]
     fn test_rice_params() {
