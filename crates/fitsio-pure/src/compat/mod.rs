@@ -44,6 +44,7 @@ pub mod images;
 #[cfg(feature = "array")]
 pub mod ndarray_compat;
 mod storage;
+mod stored;
 pub mod sys;
 /// Table column read/write traits and types.
 pub mod tables;
