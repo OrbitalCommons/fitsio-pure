@@ -2,6 +2,7 @@ use super::errors::{Error, Result};
 use super::fitsfile::FitsFile;
 use super::hdu::FitsHdu;
 use super::storage::{Old, CHUNK};
+use super::stored::{store_float, StoredInt};
 use super::sys;
 use crate::bintable::{BinaryColumnData, BinaryColumnType};
 use crate::block::padded_byte_len;
@@ -627,8 +628,9 @@ fn get_tfields(hdu: &crate::hdu::Hdu) -> Result<usize> {
 /// A numeric Rust type that table columns convert to and from.
 ///
 /// Conversions follow cfitsio: the physical value is `TZEROn + TSCALn * raw`,
-/// integer targets truncate toward zero on read and round on write, and a value
-/// that does not fit the target (or the column's storage type) is an error.
+/// integer targets truncate toward zero on read, and on write truncate or round
+/// as [`store_float`] says, and a value that does not fit the target (or the
+/// column's storage type) is an error.
 trait ColumnScalar: Copy {
     /// Exact conversion from an integer, `None` if out of range.
     fn from_int(v: i128) -> Option<Self>;
@@ -776,12 +778,15 @@ fn scale_column<T: ColumnScalar>(
     converted.ok_or_else(out_of_range)
 }
 
-fn narrow<T: Copy, S: TryFrom<i128>>(
-    data: &[T],
-    raw: impl Fn(T) -> Option<i128>,
-) -> Option<Vec<S>> {
+/// `data` as a column of `S` scaled by `tscal` and `tzero` stores it, or
+/// `None` if any of it doesn't fit.
+fn narrow<T: ColumnScalar, S: StoredInt>(data: &[T], tscal: f64, tzero: f64) -> Option<Vec<S>> {
+    let offset = integer_offset(tscal, tzero);
     data.iter()
-        .map(|&v| raw(v).and_then(|r| S::try_from(r).ok()))
+        .map(|&v| match (v.to_int(), offset) {
+            (Some(i), Some(zero)) => S::try_from(i - zero).ok(),
+            _ => store_float(v.to_f64(), tscal, tzero),
+        })
         .collect()
 }
 
@@ -793,19 +798,11 @@ fn unscale_column<T: ColumnScalar>(
     name: &str,
 ) -> Result<BinaryColumnData> {
     let col_type = &column.col_type;
-    let offset = integer_offset(tscal, tzero);
-    let raw_int = |v: T| match (v.to_int(), offset) {
-        (Some(i), Some(zero)) => Some(i - zero),
-        _ => {
-            let raw = stored(v.to_f64(), tscal, tzero).round();
-            raw.is_finite().then_some(raw as i128)
-        }
-    };
     let converted = match col_type {
-        BinaryColumnType::Byte => narrow(data, raw_int).map(BinaryColumnData::Byte),
-        BinaryColumnType::Short => narrow(data, raw_int).map(BinaryColumnData::Short),
-        BinaryColumnType::Int => narrow(data, raw_int).map(BinaryColumnData::Int),
-        BinaryColumnType::Long => narrow(data, raw_int).map(BinaryColumnData::Long),
+        BinaryColumnType::Byte => narrow(data, tscal, tzero).map(BinaryColumnData::Byte),
+        BinaryColumnType::Short => narrow(data, tscal, tzero).map(BinaryColumnData::Short),
+        BinaryColumnType::Int => narrow(data, tscal, tzero).map(BinaryColumnData::Int),
+        BinaryColumnType::Long => narrow(data, tscal, tzero).map(BinaryColumnData::Long),
         // As cfitsio writes numbers to a bit column: as its packed bytes,
         // `ceil(repeat / 8)` per row.
         BinaryColumnType::Bit => {
@@ -813,7 +810,7 @@ fn unscale_column<T: ColumnScalar>(
             if bytes_per_row == 0 || !data.len().is_multiple_of(bytes_per_row) {
                 return Err(crate::error::Error::InvalidValue.into());
             }
-            narrow::<T, u8>(data, raw_int).map(|bytes| {
+            narrow::<T, u8>(data, tscal, tzero).map(|bytes| {
                 BinaryColumnData::Bit(bytes.chunks(bytes_per_row).map(<[u8]>::to_vec).collect())
             })
         }
@@ -2123,14 +2120,14 @@ mod tests {
     }
 
     #[test]
-    fn write_float_into_integer_column_rounds() {
+    fn write_float_into_integer_column_truncates() {
         let dir = tempfile::tempdir().unwrap();
         let mut f = FitsFile::create(dir.path().join("t.fits")).open().unwrap();
         let hdu = make_typed_table(&mut f);
 
         f64::write_col(&mut f, &hdu, "SHORT", &[2.5, -2.5, 0.4, -0.6]).unwrap();
         let read_back: Vec<i16> = hdu.read_col(&f, "SHORT").unwrap();
-        assert_eq!(read_back, vec![3, -3, 0, -1]);
+        assert_eq!(read_back, vec![2, -2, 0, 0]);
     }
 
     /// A `TFORM I` column with `TZERO1 = 32768`: the FITS encoding of `u16`.

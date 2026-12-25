@@ -2,6 +2,7 @@ use super::errors::{Error, Result};
 use super::fitsfile::FitsFile;
 use super::hdu::FitsHdu;
 use super::storage::{Old, CHUNK};
+use super::stored::store_float;
 use super::sys;
 
 /// Describes the shape and type of an image HDU.
@@ -987,9 +988,9 @@ fn image_storage(file: &FitsFile, hdu: &FitsHdu) -> Result<ImageStorage> {
 
 /// Encode physical values as the image stores them into `out`, which holds
 /// exactly one stored pixel per value: undo `BZERO`/`BSCALE` and narrow to
-/// `BITPIX`, rounding to the nearest integer for integer images as cfitsio
-/// does. A value that doesn't fit is an error (cfitsio's `NUM_OVERFLOW`); the
-/// values before it are already encoded.
+/// `BITPIX`, truncating or rounding for integer images as cfitsio does (see
+/// [`store_float`]). A value that doesn't fit is an error (cfitsio's
+/// `NUM_OVERFLOW`); the values before it are already encoded.
 fn encode_into<T: ToPhysical>(data: &[T], storage: &ImageStorage, out: &mut [u8]) -> Result<()> {
     let ImageStorage {
         bitpix,
@@ -999,28 +1000,12 @@ fn encode_into<T: ToPhysical>(data: &[T], storage: &ImageStorage, out: &mut [u8]
     } = *storage;
     let exact_offset =
         (bscale == 1.0 && bzero.fract() == 0.0 && bzero.abs() < 1e20).then_some(bzero as i128);
-    let overflow = || Error::status(sys::NUM_OVERFLOW);
     let stored_float = |value: T| {
         let physical = match value.to_physical() {
             PhysicalValue::Exact(v) => v as f64,
             PhysicalValue::Scaled(v) => v,
         };
         (physical - bzero) / bscale
-    };
-    let stored_int = |value: T| match (value.to_physical(), exact_offset) {
-        (PhysicalValue::Exact(v), Some(offset)) => Ok(v - offset),
-        (value, _) => {
-            let physical = match value {
-                PhysicalValue::Exact(v) => v as f64,
-                PhysicalValue::Scaled(v) => v,
-            };
-            let stored = ((physical - bzero) / bscale).round();
-            if stored.is_finite() {
-                Ok(stored as i128)
-            } else {
-                Err(overflow())
-            }
-        }
     };
     // One loop per BITPIX, so the per-pixel work is just the conversion.
     macro_rules! encode {
@@ -1030,13 +1015,27 @@ fn encode_into<T: ToPhysical>(data: &[T], storage: &ImageStorage, out: &mut [u8]
             }
         };
     }
+    macro_rules! encode_ints {
+        ($stored:ty, $size:literal) => {
+            encode!($size, |value: T| {
+                match (value.to_physical(), exact_offset) {
+                    (PhysicalValue::Exact(v), Some(offset)) => <$stored>::try_from(v - offset).ok(),
+                    (PhysicalValue::Exact(v), None) => {
+                        store_float::<$stored>(v as f64, bscale, bzero)
+                    }
+                    (PhysicalValue::Scaled(v), _) => store_float::<$stored>(v, bscale, bzero),
+                }
+                .ok_or_else(|| Error::status(sys::NUM_OVERFLOW))
+            })
+        };
+    }
     match bitpix {
         -32 => encode!(4, |v| Ok::<_, Error>(stored_float(v) as f32)),
         -64 => encode!(8, |v| Ok::<_, Error>(stored_float(v))),
-        8 => encode!(1, |v| u8::try_from(stored_int(v)?).map_err(|_| overflow())),
-        16 => encode!(2, |v| i16::try_from(stored_int(v)?).map_err(|_| overflow())),
-        32 => encode!(4, |v| i32::try_from(stored_int(v)?).map_err(|_| overflow())),
-        _ => encode!(8, |v| i64::try_from(stored_int(v)?).map_err(|_| overflow())),
+        8 => encode_ints!(u8, 1),
+        16 => encode_ints!(i16, 2),
+        32 => encode_ints!(i32, 4),
+        _ => encode_ints!(i64, 8),
     }
     Ok(())
 }
