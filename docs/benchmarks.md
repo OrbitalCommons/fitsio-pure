@@ -12,6 +12,9 @@ cargo run -p fits-benchmark --bin fits-benchmark --features pure,cfitsio --no-de
 
 # Column benchmarks (both backends side-by-side)
 cargo run -p fits-benchmark --bin column-benchmark --features pure,cfitsio --no-default-features --release
+
+# Edits of a 1 GiB file: cfitsio, `edit` and `edit_in_place`. DIR needs 2 GiB free
+cargo run -p fits-benchmark --bin edit-benchmark --features cfitsio --release -- DIR
 ```
 
 ## Image I/O
@@ -121,6 +124,27 @@ Writes and reads single-column binary tables (f32, f64, i32, i64) at various row
 At small row counts (1K), performance is comparable. At 1M rows, cfitsio is **~10x faster** for writes and **~4-6x faster** for reads.
 
 The write gap is because fitsio-pure serializes the entire binary table HDU (header + all row data) as a single byte buffer, while cfitsio writes column data in-place to an open file handle. The read gap comes from per-element byte-swapping and column extraction versus cfitsio's optimized C routines.
+
+## Editing a 1 GiB file
+
+Each edit opens a 1.07 GB file holding a 256-plane `f32` cube, changes it and closes it, in a process of its own. Medians of 9 runs with the file in the page cache, no fsyncs, and other work running on the machine (load average 14).
+
+| Operation | With | Time, ms | Peak RSS, MB | MB read | MB written |
+|---|---|---:|---:|---:|---:|
+| Change one key | cfitsio | 1.43 | 10.8 | 0.021 | 0.003 |
+| | `edit` | 2618.00 | 1082.1 | 1073.751 | 1073.750 |
+| | `edit_in_place` | 0.19 | 9.2 | 0.009 | 0.000 |
+| Append a 2 KB table | cfitsio | 1.58 | 10.9 | 0.018 | 0.006 |
+| | `edit` | 2536.74 | 1082.1 | 1073.751 | 1073.756 |
+| | `edit_in_place` | 0.35 | 9.1 | 0.016 | 0.007 |
+| Write one 4 MB plane | cfitsio | 10.69 | 14.2 | 1.422 | 4.196 |
+| | `edit` | 3040.24 | 1086.3 | 1073.751 | 1073.750 |
+| | `edit_in_place` | 7.76 | 13.9 | 0.006 | 4.194 |
+| Create the cube plane by plane | cfitsio | 2047.84 | 14.9 | 370.666 | 2146.429 |
+| | `create` | 3147.25 | 1086.3 | 0.000 | 1073.750 |
+| | `create().in_place()` | 1440.07 | 14.4 | 0.006 | 1073.748 |
+
+`edit` and `create` hold the file in memory and save it whole, so a crash can't corrupt it. `edit_in_place` and cfitsio write only what changes, to the file itself, and can.
 
 ## Optimizations applied
 

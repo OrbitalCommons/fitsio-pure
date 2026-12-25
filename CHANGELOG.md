@@ -8,9 +8,24 @@ Welcome to new contributor Christoph Deil (@cdeil), who added the one-pass table
 
 - **`bintable::read_binary_columns_into`: several columns of a row range into caller-owned buffers, in one pass over the rows.** Each `read_binary_column_range` call parses the column cards again, allocates a `Vec` and makes its own pass over the rows, so reading several columns of a large table in chunks parses and allocates per chunk and column. The new function takes the columns from `parse_binary_table_columns` once, and a `BinaryColumnBuffer` per column (`Float(&mut [f32])`, `Double(&mut [f64])`, …). Values equal `read_binary_column_range`'s bit for bit; `TSCALn`, `TZEROn` and `TNULLn` are not applied, as there. Fixed-width columns only (logical, integer, float, complex); string, bit and variable-length columns, and buffers of the wrong type or length, are `Error::InvalidValue`. (#240, thanks @cdeil)
 - `table-benchmark` in `fits-benchmark`: times reading three `E` columns of a synthetic table with `read_binary_column`, `read_binary_column_range` per chunk, and `read_binary_columns_into` whole and per chunk, and counts their allocations.
+- **compat: `FitsFile::edit_in_place` and `NewFitsFile::in_place` write changes to the file on disk as they are made, as cfitsio does.** `FitsFile::edit` and `create` hold the whole file in memory and rewrite all of it however small the change, which they still do: a crash can't corrupt a file saved that way. In place, memory stays at about 1 MiB plus the caller's own buffers, and only what changes is written, but **a crash or a failed write partway can corrupt the file**. Every operation gives the same results, errors and bytes both ways. The file keeps its inode, links and permissions. gzip-compressed files and `[compress …]` specs are refused. `FitsFile::is_in_place` tells which kind a file is. (#166)
+
+  | 1.07 GB file, median of 9 | cfitsio | `edit` | `edit_in_place` |
+  |---|---|---|---|
+  | change one key | 1.4 ms, 11 MB RSS | 2,618 ms, 1,082 MB | 0.2 ms, 9 MB |
+  | append a 2 KB table | 1.6 ms, 11 MB | 2,537 ms, 1,082 MB | 0.4 ms, 9 MB |
+  | write one 4 MB plane | 10.7 ms, 14 MB | 3,040 ms, 1,086 MB | 7.8 ms, 14 MB |
+  | create it plane by plane | 2,048 ms, 15 MB | 3,147 ms, 1,086 MB | 1,440 ms, 14 MB |
+- `edit-benchmark` in `fits-benchmark`: the table above, with the bytes read and written.
+
+### Changed
+
+- **compat: writing headers and adding HDUs is faster.** Changing one HDU no longer parses the file's other headers again. Creating 500 small images in one file takes 5 ms instead of 486 ms, and 5,000 `write_key` calls on a 50-HDU file 219 ms instead of 1,143 ms.
 
 ### Fixed
 
+- **compat: writing rows past the end of the last table no longer panics when the file lacks the padding of its last block.** The file is padded as the table grows.
+- **compat: `create_image`, `create_table` and `create_ascii_table` never return an HDU that isn't in the file.** On a file whose last HDU lacks its block padding, they returned an earlier HDU, and the new one was written where neither fitsio-pure nor cfitsio could find it, as cfitsio also does. The last HDU is now padded first, which gives the bytes cfitsio writes when the padding is there. Only zeros, or only blanks, after the last HDU are filler, which the new HDU replaces: the file now ends where it does. On a file with any other bytes there, which cfitsio overwrites, they now fail and leave the file as it was.
 - **compat: `write_key` with `HISTORY` or `COMMENT` adds a card each time, as `fitsio` does through cfitsio, instead of overwriting the last one.** A second commentary write to an HDU, even on a newly created file, replaced the first card's value and kept the old text as a comment, so `HISTORY` records were lost. A `COMMENT` write also overwrote the standard "FITS (Flexible Image Transport System)" comment of a new file. Other keys are still updated in place. The cards written now match `fitsio` 0.21.9 with cfitsio byte for byte, on new files and on files opened for editing.
 - **A NaN or infinite header value is refused instead of written.** `Card::new`, `serialize_header`, `hierarch_cards` and the `edit` functions return `Error::InvalidValue`, and compat `write_key` fails with status 402 (`BAD_F2C`), as `fitsio` does through cfitsio, leaving the header as it was. This covers `f64`, `f32` and complex values. Before, they were written as a bare `NaN` or `inf`, with `Ok` returned; cfitsio can't read such a card, and astropy refuses the whole header. A file that already holds one still reads as before, and compat can still write its other keys or repair that one.
 

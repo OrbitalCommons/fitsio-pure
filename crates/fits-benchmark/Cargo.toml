@@ -23,6 +23,11 @@ name = "column-benchmark"
 path = "src/column_bench.rs"
 
 [[bin]]
+name = "edit-benchmark"
+path = "src/edit_bench.rs"
+required-features = ["pure"]
+
+[[bin]]
 name = "physical-benchmark"
 path = "src/physical_bench.rs"
 required-features = ["pure"]

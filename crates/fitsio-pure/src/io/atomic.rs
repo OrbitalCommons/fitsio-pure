@@ -147,13 +147,8 @@ impl AtomicFile {
         std::fs::rename(&self.temp_path, &self.target)?;
         // The temporary name is gone; nothing for Drop to clean up.
         self.temp_path = PathBuf::new();
-        #[cfg(unix)]
         if durable {
-            let dir = match self.target.parent() {
-                Some(dir) if !dir.as_os_str().is_empty() => dir,
-                _ => Path::new("."),
-            };
-            File::open(dir)?.sync_all()?;
+            sync_dir_of(&self.target)?;
         }
         Ok(())
     }
@@ -214,6 +209,22 @@ pub fn write_atomic_with<P: AsRef<Path>>(
     let mut file = AtomicFile::with_durability(path, durability)?;
     file.write_all(bytes)?;
     file.commit()
+}
+
+/// Fsync the directory `path` is in, on Unix, so that a new or renamed file's
+/// name survives a crash.
+pub(crate) fn sync_dir_of(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Follow a symbolic link so the file it points to is replaced, not the link.

@@ -709,34 +709,29 @@ pub fn write_binary_column_rows(
     }
 
     let col = &columns[col_index];
-    if first_row + column_data_rows(col, data)? > naxis2 {
+    let rows = column_data_rows(col, data)?;
+    if first_row + rows > naxis2 {
         return Err(Error::InvalidValue);
     }
     let col_offset = column_offsets(&columns)[col_index];
-    write_column_cells(
-        fits_data,
-        hdu.data_start + col_offset,
-        naxis1,
-        col,
-        first_row,
-        data,
-    )
+    let first_cell = hdu.data_start + col_offset + first_row * naxis1;
+    write_column_cells(fits_data, first_cell, naxis1, col, data, 0..rows)
 }
 
-/// Write `data` to column `col` from row `first_row` on, given where the
-/// column's first cell is and the row length. The rows must exist.
+/// Write rows `rows` of `data` to column `col`, given where in `bytes` the
+/// first of their cells goes and the table's row length.
 pub(crate) fn write_column_cells(
-    fits_data: &mut [u8],
-    column_start: usize,
+    bytes: &mut [u8],
+    first_cell: usize,
     naxis1: usize,
     col: &BinaryColumnDescriptor,
-    first_row: usize,
     data: &BinaryColumnData,
+    rows: core::ops::Range<usize>,
 ) -> Result<()> {
-    for row in 0..column_data_rows(col, data)? {
+    for (i, row) in rows.enumerate() {
         let cell_bytes = serialize_binary_column_value(&col.col_type, col.repeat, data, row)?;
-        let base = column_start + (first_row + row) * naxis1;
-        fits_data[base..base + cell_bytes.len()].copy_from_slice(&cell_bytes);
+        let base = first_cell + i * naxis1;
+        bytes[base..base + cell_bytes.len()].copy_from_slice(&cell_bytes);
     }
     Ok(())
 }
