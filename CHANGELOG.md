@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.32.0
 
-Welcome to new contributor Christoph Deil (@cdeil), who added the one-pass table column reads below (#240).
+Compat can edit files in place, as cfitsio does, and differs from cfitsio in fewer places: files cut short open, and floats written to integer data truncate. Welcome to new contributor Christoph Deil (@cdeil), who added the one-pass table column reads below (#240).
+
+**These calls now give different results:** floats written to unscaled integer images and columns, `write_key` with `HISTORY` or `COMMENT`, `FitsFile::edit` of a write-protected file, and NaN or infinite header values. See Fixed below.
+
+- **cargo-semver-checks against 0.31.3** (`--all-features`): 202 checks, all pass. The API changes are additions; the release is minor because results change.
+- **Checks against this release:**
+  - FastFitsCutter, soar-video, Transit-Detector, serialimage, refimage and AstroBurst pass against it unchanged.
+  - rustafits builds, and its tests pass but for its existing timing test.
+  - 1,992 files cut short at random, made from 166 test files, read with no panic, and every value read equals the whole file's.
 
 ### Added
 
