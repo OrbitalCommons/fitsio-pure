@@ -1,10 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.33.0
+
+A `Header` type makes a new file's header from an existing one's, leaving the cards it copies as they were written, and compat reads quoted numbers as cfitsio does.
+
+**These calls now give different results:** compat's `read_key::<f64>` and `read_key::<f32>` of a quoted number or a logical, which were errors. See Fixed below.
+
+- **cargo-semver-checks against 0.32.0** (`--all-features`): 202 checks, all pass. The API changes are additions.
+- **Checks against this release:**
+  - FastFitsCutter, soar-video, Transit-Detector, serialimage, refimage and AstroBurst pass against it unchanged.
+  - rustafits builds, and its tests pass but for its existing timing test.
 
 ### Added
 
-- **`header::Header`: a header as its 80-byte cards, for making a new file's header from an existing one's.** Going through `Card`s rewrites every value in this crate's layout (`1.50E3` becomes `1500.0`); a `Header` leaves each card as it was written until that card is changed. Read one with `Header::from_bytes`, or start with `Header::primary`; then `get`, `get_f64`, `set`, `set_with_comment`, `remove`, `retain`, `append`, `push` and `push_text`, and `to_bytes`. `HIERARCH` names and strings continued over `CONTINUE` cards are found, replaced and removed whole. Works without `std`.
+- **`header::Header`: a header as its 80-byte cards, for making a new file's header from an existing one's.** Going through `Card`s rewrites every value in this crate's layout (`1.50E3` becomes `1500.`); a `Header` leaves each card as it was written until that card is changed. Read one with `Header::from_bytes`, or start with `Header::primary`; then `get`, `get_f64`, `set`, `set_with_comment`, `remove`, `retain`, `append`, `push` and `push_text`, and `to_bytes`. `HIERARCH` names and strings continued over `CONTINUE` cards are found, replaced and removed whole. Works without `std`.
 - `header::KeywordClass::of`: what a keyword describes (the HDU's structure, its compression, scaling, columns or checksum, or none of these), to choose the cards to copy. The classes are cfitsio's `fits_get_keyclass`'s, some taken together.
 - compat: `FitsHdu::read_header` reads an HDU's `Header`, and `NewFitsFile::with_header` creates a file with one, in memory or in place, its data zeros.
 - `Value::to_f64`: a value as a number, converted as cfitsio converts it.
