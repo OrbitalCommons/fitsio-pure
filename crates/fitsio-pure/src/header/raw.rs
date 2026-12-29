@@ -23,7 +23,7 @@ const COMMENTARY_WIDTH: usize = CARD_SIZE - 8;
 ///
 /// [`parse_header_blocks`](super::parse_header_blocks) and
 /// [`serialize_header`](super::serialize_header) go through [`Card`]s, which
-/// write a value back in this crate's layout: `1.50E3` becomes `1500.0`. Here
+/// write a value back in this crate's layout: `1.50E3` becomes `1500.`. Here
 /// every card stays as it was written until it is changed itself, so this is
 /// the type for making a new file's header from an existing one's.
 ///
