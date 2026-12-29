@@ -22,6 +22,25 @@ pub enum Value {
     Undefined,
 }
 
+impl Value {
+    /// The value as a number, or `None` if it isn't one, converted as
+    /// cfitsio's `ffgkyd` converts it: a logical is 1 or 0, and a string that
+    /// starts with a number followed by a blank, or nothing, is that number.
+    /// Only the empty string differs, which cfitsio reads as 0.
+    pub fn to_f64(&self) -> Option<f64> {
+        match self {
+            Value::Logical(b) => Some(f64::from(u8::from(*b))),
+            Value::Integer(n) => Some(*n as f64),
+            Value::Float(f) => Some(*f),
+            Value::String(s) => {
+                let number = s.trim_start().split(' ').next()?;
+                parse_float_str(number).filter(|f| f.is_finite())
+            }
+            Value::ComplexInt(..) | Value::ComplexFloat(..) | Value::Undefined => None,
+        }
+    }
+}
+
 /// Split a value field at the comment separator.
 ///
 /// Returns `(value_part, optional_comment)`. The comment does not include the

@@ -81,20 +81,18 @@ impl FromCardValue for i32 {
 
 impl FromCardValue for f64 {
     fn from_card_value(value: crate::value::Value) -> Result<Self> {
-        match value {
-            crate::value::Value::Float(f) => Ok(f),
-            crate::value::Value::Integer(n) => Ok(n as f64),
-            _ => Err(Error::status(sys::BAD_C2D)),
-        }
+        value.to_f64().ok_or(Error::status(sys::BAD_C2D))
     }
 }
 
 impl FromCardValue for f32 {
     fn from_card_value(value: crate::value::Value) -> Result<Self> {
         match value {
-            crate::value::Value::Float(f) => Ok(f as f32),
             crate::value::Value::Integer(n) => Ok(n as f32),
-            _ => Err(Error::status(sys::BAD_C2F)),
+            _ => value
+                .to_f64()
+                .map(|f| f as f32)
+                .ok_or(Error::status(sys::BAD_C2F)),
         }
     }
 }
