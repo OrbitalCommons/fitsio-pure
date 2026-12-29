@@ -6,9 +6,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::str;
 
-use crate::block::{BLOCK_SIZE, CARDS_PER_BLOCK, CARD_SIZE, HEADER_PAD_BYTE};
+use crate::block::{padded_byte_len, BLOCK_SIZE, CARDS_PER_BLOCK, CARD_SIZE, HEADER_PAD_BYTE};
 use crate::error::{Error, Result};
 use crate::value::{format_value, parse_value, Value};
+
+mod raw;
+
+pub use raw::{Header, KeywordClass};
 
 // ── Types ──
 
@@ -186,7 +190,6 @@ pub(crate) fn decode_card(card_bytes: &[u8; CARD_SIZE], comments: bool) -> Resul
 
 /// Whether [`parse_card`] would read `card_bytes`, and its error if not,
 /// without decoding it.
-#[cfg(feature = "compat")]
 pub(crate) fn check_card(card_bytes: &[u8; CARD_SIZE]) -> Result<()> {
     let keyword = &card_bytes[..8];
     if !keyword.iter().all(|b| (b' '..=b'~').contains(b)) {
@@ -558,7 +561,6 @@ const KW_HIERARCH: [u8; 8] = *b"HIERARCH";
 
 /// Whether `name` needs the `HIERARCH` convention: longer than 8 characters
 /// or containing a space, neither of which a standard keyword can hold.
-#[cfg(feature = "compat")]
 pub(crate) fn needs_hierarch(name: &str) -> bool {
     name.len() > 8 || name.contains(' ')
 }
@@ -1067,23 +1069,15 @@ pub(crate) fn serialize_file_header(cards: &[Card]) -> Result<Vec<u8>> {
     }
 
     let formatted: Vec<[u8; CARD_SIZE]> = cards.iter().flat_map(format_cards).collect();
+    Ok(padded_blocks(&formatted))
+}
 
-    let total_cards = formatted.len() + 1; // +1 for END
-    let total_blocks = total_cards.div_ceil(CARDS_PER_BLOCK);
-    let total_bytes = total_blocks * BLOCK_SIZE;
-
-    let mut buf = vec![HEADER_PAD_BYTE; total_bytes];
-
-    for (i, card) in formatted.iter().enumerate() {
-        let offset = i * CARD_SIZE;
-        buf[offset..offset + CARD_SIZE].copy_from_slice(card);
-    }
-
-    let end_offset = formatted.len() * CARD_SIZE;
-    let end_card = format_end_card();
-    buf[end_offset..end_offset + CARD_SIZE].copy_from_slice(&end_card);
-
-    Ok(buf)
+/// `cards`, then the END card, padded to whole blocks.
+fn padded_blocks(cards: &[[u8; CARD_SIZE]]) -> Vec<u8> {
+    let mut buf = cards.concat();
+    buf.extend(format_end_card());
+    buf.resize(padded_byte_len(buf.len()), HEADER_PAD_BYTE);
+    buf
 }
 
 // ── Validation ──

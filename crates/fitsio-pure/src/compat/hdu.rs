@@ -3,6 +3,7 @@ use super::fitsfile::FitsFile;
 use super::headers::{ReadsKey, ReadsLongStr, WritesKey};
 use super::images::{ReadImage, WriteImage};
 use super::tables::{ConcreteColumnDescription, ReadsCol, WritesCol};
+use crate::header::Header;
 use std::ops::Range;
 
 /// Re-exported here too, where `fitsio` has it, so `use fitsio::hdu::DescribesHdu`
@@ -66,6 +67,17 @@ impl FitsHdu {
     /// [`read_key`](Self::read_key) reads it.
     pub fn read_key_longstr<T: ReadsLongStr>(&self, file: &FitsFile, name: &str) -> Result<T> {
         T::read_key_longstr(file, self, name)
+    }
+
+    /// This HDU's header, each card as it is in the file, to make a new
+    /// file's header from. See [`NewFitsFile::with_header`].
+    ///
+    /// [`NewFitsFile::with_header`]: super::fitsfile::NewFitsFile::with_header
+    pub fn read_header(&self, file: &FitsFile) -> Result<Header> {
+        let hdu = file.hdu_at(self.number)?;
+        let mut bytes = vec![0; hdu.data_start - hdu.header_start];
+        file.read_at(hdu.header_start, &mut bytes)?;
+        Ok(Header::from_bytes(&bytes)?)
     }
 
     /// Write a header keyword value to this HDU.

@@ -16,6 +16,7 @@ use super::storage::{DiskHeaders, DiskIndex, Loaded, Old, Storage};
 use super::sys;
 use super::tables::TableLayout;
 use crate::block::padded_byte_len;
+use crate::header::Header;
 use crate::io::{sync_dir_of, write_atomic_with, Durability};
 
 /// Whether a file is opened for reading or writing.
@@ -83,10 +84,17 @@ pub struct FitsFile {
 /// Builder for creating a new FITS file.
 pub struct NewFitsFile<'a> {
     path: PathBuf,
-    image_description: Option<ImageDescription<'a>>,
+    primary: NewPrimary<'a>,
     overwrite: bool,
     durable: bool,
     in_place: bool,
+}
+
+/// The primary HDU of a new file.
+enum NewPrimary<'a> {
+    Empty,
+    Image(ImageDescription<'a>),
+    Header(&'a Header),
 }
 
 /// Trait for types that can identify an HDU (by index or name).
@@ -520,7 +528,7 @@ impl FitsFile {
     /// with the usual methods and take the result with [`FitsFile::into_bytes`];
     /// `flush` and `Drop` never write it to disk.
     pub fn create_in_memory() -> Result<Self> {
-        Self::create_in_memory_as(None)
+        Self::create_in_memory_as(NewPrimary::Empty)
     }
 
     /// Create a new, writable in-memory FITS file whose primary HDU is an image
@@ -529,11 +537,11 @@ impl FitsFile {
     ///
     /// Write its pixels through [`FitsFile::primary_hdu`].
     pub fn create_in_memory_with_custom_primary(desc: &ImageDescription) -> Result<Self> {
-        Self::create_in_memory_as(Some(desc))
+        Self::create_in_memory_as(NewPrimary::Image(desc.clone()))
     }
 
-    fn create_in_memory_as(desc: Option<&ImageDescription>) -> Result<Self> {
-        let (header, data_len) = primary_hdu_header(desc)?;
+    fn create_in_memory_as(primary: NewPrimary) -> Result<Self> {
+        let (header, data_len) = primary_hdu_header(&primary)?;
         let mut file = Self::new_in_memory(Vec::new(), FileOpenMode::ReadWrite);
         file.write_new_hdu(0, 0, &header, data_len)?;
         Ok(file)
@@ -620,7 +628,7 @@ impl FitsFile {
     pub fn create<'a, P: AsRef<Path>>(path: P) -> NewFitsFile<'a> {
         NewFitsFile {
             path: path.as_ref().to_path_buf(),
-            image_description: None,
+            primary: NewPrimary::Empty,
             overwrite: false,
             durable: false,
             in_place: false,
@@ -1188,7 +1196,38 @@ impl<'a> NewFitsFile<'a> {
     /// Make the primary HDU an image described by `description` instead of an
     /// empty one, so its pixels can be written through [`FitsFile::primary_hdu`].
     pub fn with_custom_primary(mut self, description: &ImageDescription<'a>) -> Self {
-        self.image_description = Some(description.clone());
+        self.primary = NewPrimary::Image(description.clone());
+        self
+    }
+
+    /// Give the primary HDU `header`, with every card as it is there, and
+    /// zeros for the data it describes. This is the way to make a file whose
+    /// header comes from another one's:
+    ///
+    /// ```
+    /// use fitsio_pure::compat::fitsfile::FitsFile;
+    /// use fitsio_pure::header::{Header, KeywordClass};
+    ///
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// # let (input, output) = (dir.path().join("in.fits"), dir.path().join("out.fits"));
+    /// # FitsFile::create(&input).open()?;
+    /// let old = FitsFile::open(&input)?;
+    /// let mut kept = old.primary_hdu()?.read_header(&old)?;
+    /// kept.retain(|name| KeywordClass::of(name) == KeywordClass::Other);
+    /// let mut header = Header::primary(-32, &[200, 100])?;
+    /// header.append(&kept);
+    ///
+    /// let mut new = FitsFile::create(&output).with_header(&header).open()?;
+    /// new.primary_hdu()?.write_image(&mut new, &vec![1.5f32; 20_000])?;
+    /// # Ok::<(), fitsio_pure::compat::errors::Error>(())
+    /// ```
+    ///
+    /// This and [`with_custom_primary`](NewFitsFile::with_custom_primary)
+    /// replace each other: the last one called holds. If `header` isn't that
+    /// of a primary HDU, [`open`](NewFitsFile::open) fails before touching
+    /// any file.
+    pub fn with_header(mut self, header: &'a Header) -> Self {
+        self.primary = NewPrimary::Header(header);
         self
     }
 
@@ -1220,7 +1259,8 @@ impl<'a> NewFitsFile<'a> {
     }
 
     /// Finalize creation: start the file with a primary HDU (minimal unless
-    /// [`NewFitsFile::with_custom_primary`] was given) and return an open `FitsFile`.
+    /// [`NewFitsFile::with_custom_primary`] or [`NewFitsFile::with_header`]
+    /// was given) and return an open `FitsFile`.
     ///
     /// As with cfitsio, the file is created here but its contents are written
     /// when it is flushed or dropped, so the image isn't written twice. Until
@@ -1229,7 +1269,7 @@ impl<'a> NewFitsFile<'a> {
     /// atomically. The new file is held in memory whole; for one too large
     /// for that, see [`NewFitsFile::in_place`].
     pub fn open(self) -> Result<FitsFile> {
-        let (header, data_len) = primary_hdu_header(self.image_description.as_ref())?;
+        let (header, data_len) = primary_hdu_header(&self.primary)?;
         let (path, compression) = super::compression::split_path(&self.path)?;
         if self.in_place && compression.is_some() {
             return Err(Error::Message(format!(
@@ -1278,15 +1318,24 @@ impl<'a> NewFitsFile<'a> {
 }
 
 /// The header of a new primary HDU, and the length of its data unit: minimal
-/// when `desc` is `None`, otherwise an image named `_PRIMARY` (as rust-fitsio
-/// names it).
-fn primary_hdu_header(desc: Option<&ImageDescription>) -> Result<(Vec<u8>, usize)> {
-    match desc {
-        None => {
+/// when it is empty, or an image named `_PRIMARY` (as rust-fitsio names it)
+/// when it is described.
+fn primary_hdu_header(primary: &NewPrimary) -> Result<(Vec<u8>, usize)> {
+    match primary {
+        NewPrimary::Empty => {
             let cards = cfitsio_primary_cards(8, &[])?;
             Ok((crate::header::serialize_header(&cards)?, 0))
         }
-        Some(desc) => {
+        NewPrimary::Header(header) => {
+            let header = header.to_bytes()?;
+            let hdu = crate::hdu::hdu_of_header(&header, 0, true)
+                .filter(|_| header.starts_with(b"SIMPLE  "))
+                .ok_or_else(|| {
+                    Error::Message("the header is not that of a primary HDU".to_string())
+                })?;
+            Ok((header, hdu.data_len))
+        }
+        NewPrimary::Image(desc) => {
             // `dimensions` are row-major, as in `fitsio`; FITS lists NAXIS1 first.
             let cards = cfitsio_primary_cards(
                 desc.data_type.to_bitpix(),

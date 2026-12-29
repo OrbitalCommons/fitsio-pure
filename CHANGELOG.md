@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`header::Header`: a header as its 80-byte cards, for making a new file's header from an existing one's.** Going through `Card`s rewrites every value in this crate's layout (`1.50E3` becomes `1500.0`); a `Header` leaves each card as it was written until that card is changed. Read one with `Header::from_bytes`, or start with `Header::primary`; then `get`, `get_f64`, `set`, `set_with_comment`, `remove`, `retain`, `append`, `push` and `push_text`, and `to_bytes`. `HIERARCH` names and strings continued over `CONTINUE` cards are found, replaced and removed whole. Works without `std`.
+- `header::KeywordClass::of`: what a keyword describes (the HDU's structure, its compression, scaling, columns or checksum, or none of these), to choose the cards to copy. The classes are cfitsio's `fits_get_keyclass`'s, some taken together.
+- compat: `FitsHdu::read_header` reads an HDU's `Header`, and `NewFitsFile::with_header` creates a file with one, in memory or in place, its data zeros.
+- `Value::to_f64`: a value as a number, converted as cfitsio converts it.
+
+### Fixed
+
+- **compat: `read_key::<f64>` and `read_key::<f32>` read a quoted number (`BMAJ = '0.004'`) and a logical as a number, as cfitsio does.** They were `BAD_C2D` and `BAD_C2F` errors. A string that doesn't start with a number still is, and so is an empty one, which cfitsio reads as 0.
+
 ## 0.32.0
 
 Compat can edit files in place, as cfitsio does, and differs from cfitsio in fewer places: files cut short open, and floats written to integer data truncate. Welcome to new contributor Christoph Deil (@cdeil), who added the one-pass table column reads below (#240).
